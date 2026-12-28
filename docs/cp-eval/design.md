@@ -107,6 +107,18 @@ Checks per stage: achieved send rate matches the offered rate (otherwise the cli
 - How runs are driven, repeated, recorded and kept safe: [execution-design.md](execution-design.md).
 - Behind the llm-d P/D sidecar the client-side cached-token count may read 0 ([inference-perf#818](https://github.com/kubernetes-sigs/inference-perf/issues/818)): the prefix-cache hit rate is taken from the prefill pods' vLLM metrics.
 
+### 5.5 Production replay vs a constant-rate sweep
+
+A regular sweep sends constant-rate stages of one fixed prompt and output length, from a small set of shared system prompts, so its cache hit rate is very high. Production replay keeps what the sweep removes:
+
+| | constant-rate sweep | production replay |
+|---|---|---|
+| arrivals | constant-rate stages | Poisson arrivals following production's minute-by-minute rate, plus hour-long runs |
+| prompt and output length | one fixed value each | the production distributions, uncapped where the model allows (D-25) |
+| prefix reuse | a few system prompts | production's reuse structure; the environment's cache size decides the hit rate it reaches (D-24) |
+
+Long production prompts load prefill, the KV hand-off and decode KV memory far more per request, so the binding limit and the knee can differ from the sweep's. Measured comparisons: `results.md` (confidential).
+
 ## 6. Workload: from production metrics to a spec
 
 ### 6.1 What we extract
@@ -152,7 +164,6 @@ The spec is scaled by a **rate multiplier** (same shape, more traffic) and playe
 - **[Q-2]** Which metrics does the testground export, and at what resolution? Must match what the production export has.
 - **[Q-3]** Agree the saturation signals of [D-14] with the BLIS side, so all three report the same knee.
 - **[Q-5]** Fidelity tolerances.
-- **[Q-6]** Success thresholds for "good enough" and "better than BLIS" (after E1).
 
 ## 10. Risks and critical points
 
@@ -174,3 +185,14 @@ The spec is scaled by a **rate multiplier** (same shape, more traffic) and playe
 | D-13 | Load generator: inference-perf (Poisson stages, then trace replay) + our trace synthesizer and knee readout (proposed) | 2026-12-24 |
 | D-14 | Knee from several separate saturation signals (early + critical), per side, as a bracket | 2026-12-24 |
 | D-15 | inference-perf: public upstream tip, pinned by image digest | 2026-12-24 |
+| D-22 | P/D KV transfer over RDMA; running without RDMA is not an option | 2026-12-25 |
+| D-23 | A load ladder is one `trace_replay` stage, with the steps and gaps written into the trace timestamps | 2026-12-25 |
+| D-24 | The hit target is production's prefill not-computed fraction; the trace sets the prompt structure, the environment's cache decides the hit rate it reaches | 2026-12-25 |
+| D-25 | Prompts are production-identical; lengths are capped only where the model cannot take them | 2026-12-25 |
+| D-26 | Use the DeepSeek production metrics as soon as they are relevant | 2026-12-25 |
+| — | Percentiles are read from server histograms and reported as bucket intervals | 2026-12-25 |
+| — | Tooling-cluster runs use short ladders; full ladders only on the testground | 2026-12-25 |
+| D-27 | Real tests use decode `kv_load_failure_policy: recompute` | 2026-12-28 |
+| D-28 | cp-eval reports predictions beside measured values in full; it does not define what is "good enough" (replaces Q-6) | 2026-12-28 |
+| D-29 | The runbook is environment-agnostic: deploying the tested environment is separate from the benchmark workload, and the runbook never modifies the environment | 2026-12-28 |
+| D-31 | Tenant-aware production replay, first form: agent sessions written into the open-loop trace, one trace and client per tenant group with a static fairness header. Groups come from the per-tenant extraction; both fairness header names are sent; no sub-agents in v1; speculative-decode acceptance is reported, not pinned. A closed-loop form (inference-perf's agentic generators) may follow | 2026-12-28 |
