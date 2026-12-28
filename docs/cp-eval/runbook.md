@@ -1,6 +1,6 @@
 # cp-eval runbook: a production-shaped benchmark on an existing environment
 
-This runbook takes a production metrics export and produces a load test with the same statistical shape: arrival rate over time, prompt and output lengths, and shared-prefix reuse. It replays the test against an environment that is already running, exports the server metrics of the run, and checks that the servers saw the intended workload. The verified run is the measured side of the capacity-planner and BLIS comparison (the analysis playbook, in preparation).
+This runbook takes a production metrics export and produces a load test with the same statistical shape: arrival rate over time, prompt and output lengths, and shared-prefix reuse. It replays the test against an environment that is already running, exports the server metrics of the run, and checks that the servers saw the intended workload. The verified run is the measured side of the capacity-planner and BLIS comparison ([analysis-playbook.md](analysis-playbook.md)).
 
 **The runbook does not deploy, configure or change the environment.** The environment's owner sets it up the way they want. The runbook only adds a CPU-only client Job and then reads metrics. Its tools are in `tools/cp-eval/` (`trace/`, `bench/`, `e2e/verify.py`).
 
@@ -128,7 +128,7 @@ These pass marks check only one thing: that the servers saw the trace. They say 
 
 1. Run the ladder trace, then sections 4–5. The per-step table is the measured load-latency curve. The knee is where queues start to grow and TTFT leaves its floor.
 2. Pick the hour's rate scale from that table: the target mean rate divided by the spec's `rate_mean` (in `hour-summary.json`). Generate the hour trace and run it.
-3. Hand the verified exports, `verify.json` and the deployment record to the comparison (the analysis playbook, in preparation). The predictions there must be made from inputs that are fixed before the run they are compared with.
+3. Hand the verified exports, `verify.json` and the deployment record to the comparison ([analysis-playbook.md](analysis-playbook.md)). The predictions there must be made from inputs that are fixed before the run they are compared with.
 
 ## 7. Notes from the tooling runs
 
