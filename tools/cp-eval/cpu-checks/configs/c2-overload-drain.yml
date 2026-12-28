@@ -1,0 +1,20 @@
+# C1 cold start + C2 drain at stage end under overload + C3 zero-rate pause stage.
+# Simulator: --max-num-seqs=4 --time-to-first-token=500ms --inter-token-latency=20ms, 50 output tokens
+# => about 1.5 s per request, capacity about 2.7 req/s. Stage 1 offers 10 req/s for 60 s (about 3.7x).
+api: {type: completion, streaming: true}
+server: {type: vllm, model_name: Qwen/Qwen3-0.6B, base_url: "http://cp-eval-sim:8000", ignore_eos: true}
+tokenizer: {pretrained_model_name_or_path: Qwen/Qwen3-0.6B}
+data:
+  type: random
+  input_distribution: {min: 150, max: 250, mean: 200, std_dev: 20}
+  output_distribution: {min: 50, max: 50, mean: 50, std_dev: 0}
+load:
+  type: poisson
+  base_seed: 12345
+  num_workers: 2
+  worker_max_concurrency: 1000
+  request_timeout: 900
+  stages:
+    - {rate: 10, duration: 60}
+    - {rate: 0, duration: 30}
+    - {rate: 1, duration: 30}

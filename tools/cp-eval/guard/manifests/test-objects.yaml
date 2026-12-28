@@ -1,0 +1,44 @@
+# S0 test objects: NO GPU requests. Apply only for the safety tests; delete by label afterwards.
+# Dummy fleet: labelled cp-eval/gpu=true so the guard treats it as a GPU fleet.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cp-eval-dummy-fleet
+  labels: {cp-eval/managed: "true", cp-eval/gpu: "true", cp-eval/part: test}
+spec:
+  replicas: 0
+  selector: {matchLabels: {app: cp-eval-dummy-fleet}}
+  template:
+    metadata:
+      labels: {app: cp-eval-dummy-fleet, cp-eval/managed: "true", cp-eval/part: test}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: sleep
+          image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:890ded20c72f81acaba090d483e20f5c9171ee8c336aa00d70492443336ae79a
+          command: [/bin/sh, -c, "sleep infinity"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 50m, memory: 64Mi}
+---
+# T8: managed (teardown finds it) but NOT cp-eval/gpu: the guard must never touch it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cp-eval-t8-unlabelled
+  labels: {cp-eval/managed: "true", cp-eval/part: test}
+spec:
+  replicas: 0
+  selector: {matchLabels: {app: cp-eval-t8-unlabelled}}
+  template:
+    metadata:
+      labels: {app: cp-eval-t8-unlabelled, cp-eval/managed: "true", cp-eval/part: test}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: sleep
+          image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:890ded20c72f81acaba090d483e20f5c9171ee8c336aa00d70492443336ae79a
+          command: [/bin/sh, -c, "sleep infinity"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 50m, memory: 64Mi}

@@ -1,0 +1,202 @@
+# Small P/D fleet for tooling-cluster tests (T12, later E0): 1 prefill + 1 decode, 1 GPU each, Qwen/Qwen3-0.6B.
+# Derived from upstream llm-d guides/pd-disaggregation/modelserver/gpu/vllm/base (llm-d 5780cdf2),
+# with these changes:
+#  - plain Deployments instead of a DisaggregatedSet, so the cp-eval guard (which scales Deployments
+#    labelled cp-eval/gpu=true) covers the GPU pods; strategy Recreate (no surge GPUs);
+#  - replicas 0: only a run holding a live lease scales them up;
+#  - tiny model, TP1 on both roles, smaller CPU/memory;
+#  - RDMA without SCC changes (SCC restricted-v2, no added capabilities): one rdma/roce_gdr per pod and
+#    the namespace NAD multi-nic-compute, UCX_MAX_RMA_RAILS=1 (a pattern already running on this cluster),
+#    instead of the guide's ocp overlay (8 SR-IOV VFs, IPC_LOCK/NET_ADMIN etc. = privileged SCC,
+#    node-local model cache). RDMA use must be proven by the test (UCX_PROTO_INFO log, transfer rate);
+#  - images pinned (sidecar by digest; upstream uses :main).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pd-disagg-vllm
+  labels: {cp-eval/managed: "true", cp-eval/part: pd-stack}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pd-disagg-vllm-sidecar-allowlist
+  labels: {cp-eval/managed: "true", cp-eval/part: pd-stack}
+rules:
+  - apiGroups: [inference.networking.k8s.io]
+    resources: [inferencepools]
+    verbs: [list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pd-disagg-vllm-sidecar-allowlist
+  labels: {cp-eval/managed: "true", cp-eval/part: pd-stack}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pd-disagg-vllm-sidecar-allowlist}
+subjects: [{kind: ServiceAccount, name: pd-disagg-vllm}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cp-eval-pd-prefill
+  labels: {cp-eval/managed: "true", cp-eval/gpu: "true", cp-eval/part: pd-stack}
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: cp-eval-pd-prefill}}
+  template:
+    metadata:
+      labels:
+        app: cp-eval-pd-prefill
+        cp-eval/managed: "true"
+        cp-eval/part: pd-stack
+        llm-d.ai/guide: pd-disaggregation
+        llm-d.ai/inference-serving: "true"
+        llm-d.ai/model: qwen3-0.6b
+        llm-d.ai/role: prefill
+      annotations:
+        k8s.v1.cni.cncf.io/networks: multi-nic-compute   # namespace NAD (RDMA NICs), already in the namespace
+    spec:
+      serviceAccountName: pd-disagg-vllm
+      terminationGracePeriodSeconds: 75
+      containers:
+        - name: modelserver
+          image: docker.io/vllm/vllm-openai:v0.34.0
+          command: [vllm, serve]
+          args:
+            - Qwen/Qwen3-0.6B
+            - --disable-access-log-for-endpoints=/health,/metrics,/v1/models
+            - --tensor-parallel-size=1
+            - --block-size=128
+            - --max-model-len=8192
+            - --kv-transfer-config
+            - '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"]}}'
+            - --no-disable-hybrid-kv-cache-manager
+            - --shutdown-timeout=45
+          env:
+            - name: HF_TOKEN
+              valueFrom: {secretKeyRef: {name: llm-d-hf-token, key: HF_TOKEN}}
+            - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: VLLM_HTTP_TIMEOUT_KEEP_ALIVE, value: "120"}
+            - {name: UCX_MAX_RMA_RAILS, value: "1"}   # one RDMA NIC per pod (one rdma/roce_gdr)
+            - {name: UCX_PROTO_INFO, value: "y"}      # log the transport UCX picks: the test checks it is RDMA
+            - {name: USER, value: llm-d}
+          lifecycle: {preStop: {exec: {command: [/bin/sleep, "15"]}}}
+          ports:
+            - {containerPort: 8000, name: modelserver, protocol: TCP}
+            - {containerPort: 5600, name: nixl, protocol: TCP}
+          resources:
+            requests: {cpu: "4", memory: 24Gi, nvidia.com/gpu: "1", rdma/roce_gdr: "1"}
+            limits: {cpu: "8", memory: 32Gi, nvidia.com/gpu: "1", rdma/roce_gdr: "1"}
+          livenessProbe: {httpGet: {path: /health, port: modelserver}, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3}
+          readinessProbe: {httpGet: {path: /v1/models, port: modelserver}, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 3}
+          startupProbe: {httpGet: {path: /v1/models, port: modelserver}, initialDelaySeconds: 15, periodSeconds: 15, timeoutSeconds: 5, failureThreshold: 60}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: cache, mountPath: /.cache}
+            - {name: triton, mountPath: /.triton}
+            - {name: config, mountPath: /.config}
+      volumes:
+        - {name: shm, emptyDir: {medium: Memory, sizeLimit: 4Gi}}
+        - {name: cache, emptyDir: {}}
+        - {name: triton, emptyDir: {}}
+        - {name: config, emptyDir: {}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cp-eval-pd-decode
+  labels: {cp-eval/managed: "true", cp-eval/gpu: "true", cp-eval/part: pd-stack}
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: cp-eval-pd-decode}}
+  template:
+    metadata:
+      labels:
+        app: cp-eval-pd-decode
+        cp-eval/managed: "true"
+        cp-eval/part: pd-stack
+        llm-d.ai/guide: pd-disaggregation
+        llm-d.ai/inference-serving: "true"
+        llm-d.ai/model: qwen3-0.6b
+        llm-d.ai/role: decode
+      annotations:
+        k8s.v1.cni.cncf.io/networks: multi-nic-compute
+    spec:
+      serviceAccountName: pd-disagg-vllm
+      terminationGracePeriodSeconds: 75
+      initContainers:
+        - name: routing-proxy          # native sidecar (restartPolicy Always), as upstream
+          image: ghcr.io/llm-d/llm-d-router-disagg-sidecar@sha256:28a6c247e6fab96dc7551ded01b607f985fd5096178ff159c8da3aa94e1cb3d8
+          restartPolicy: Always
+          args:
+            - --port=8000
+            - --kv-connector=nixlv2
+            - --zap-log-level=1
+            - --secure-serving=false
+            - --enable-ssrf-protection=true
+            - --inference-pool=$(POD_NAMESPACE)/pd-disaggregation
+          env:
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          ports: [{containerPort: 8000, name: sidecar, protocol: TCP}]
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {memory: 2Gi}
+          securityContext: {allowPrivilegeEscalation: false, runAsNonRoot: true}
+          volumeMounts:
+            - {name: sidecar-sa-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      containers:
+        - name: modelserver
+          image: docker.io/vllm/vllm-openai:v0.34.0
+          command: [vllm, serve]
+          args:
+            - Qwen/Qwen3-0.6B
+            - --disable-access-log-for-endpoints=/health,/metrics,/v1/models
+            - --tensor-parallel-size=1
+            - --block-size=128
+            - --max-model-len=8192
+            - --kv-transfer-config
+            - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"]}}'
+            - --no-disable-hybrid-kv-cache-manager
+            - --port=8200
+            - --shutdown-timeout=45
+          env:      # same as prefill (YAML anchors do not cross documents)
+            - name: HF_TOKEN
+              valueFrom: {secretKeyRef: {name: llm-d-hf-token, key: HF_TOKEN}}
+            - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: UCX_MAX_RMA_RAILS, value: "1"}   # one RDMA NIC per pod (one rdma/roce_gdr)
+            - {name: UCX_PROTO_INFO, value: "y"}      # log the transport UCX picks: the test checks it is RDMA
+            - {name: USER, value: llm-d}
+          lifecycle: {preStop: {exec: {command: [/bin/sleep, "15"]}}}
+          ports:
+            - {containerPort: 8200, name: modelserver, protocol: TCP}
+            - {containerPort: 5600, name: nixl, protocol: TCP}
+          resources:
+            requests: {cpu: "4", memory: 24Gi, nvidia.com/gpu: "1", rdma/roce_gdr: "1"}
+            limits: {cpu: "8", memory: 32Gi, nvidia.com/gpu: "1", rdma/roce_gdr: "1"}
+          livenessProbe: {httpGet: {path: /health, port: modelserver}, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3}
+          readinessProbe: {httpGet: {path: /v1/models, port: modelserver}, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 3}
+          startupProbe: {httpGet: {path: /v1/models, port: modelserver}, initialDelaySeconds: 15, periodSeconds: 15, timeoutSeconds: 5, failureThreshold: 60}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: cache, mountPath: /.cache}
+            - {name: triton, mountPath: /.triton}
+            - {name: config, mountPath: /.config}
+      volumes:
+        - name: sidecar-sa-token
+          projected:
+            sources:
+              - serviceAccountToken: {expirationSeconds: 3600, path: token}
+              - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}
+              - downwardAPI: {items: [{path: namespace, fieldRef: {fieldPath: metadata.namespace}}]}
+        - {name: shm, emptyDir: {medium: Memory, sizeLimit: 4Gi}}
+        - {name: cache, emptyDir: {}}
+        - {name: triton, emptyDir: {}}
+        - {name: config, emptyDir: {}}

@@ -1,0 +1,19 @@
+# C5: prompts from a Mooncake trace (lengths + hash_ids), arrivals from a Poisson stage.
+# Simulator with its KV cache on: --enable-kvcache --kv-cache-size=100000 (and enough capacity for 5 req/s).
+# Checks: rows are used in order, shared hash_ids give server-side prefix-cache hits; what happens when rows run out
+# (stage 2 asks for more requests than the 400 rows hold).
+api: {type: completion, streaming: true}
+server: {type: vllm, model_name: Qwen/Qwen3-0.6B, base_url: "http://cp-eval-sim:8000", ignore_eos: true}
+tokenizer: {pretrained_model_name_or_path: Qwen/Qwen3-0.6B}
+data:
+  type: random
+  trace: {file: /etc/config/c5-trace.jsonl, format: Mooncake, block_size: 128}
+load:
+  type: poisson
+  base_seed: 12345
+  num_workers: 2
+  worker_max_concurrency: 1000
+  request_timeout: 900
+  stages:
+    - {rate: 5, duration: 60}
+    - {rate: 5, duration: 40}

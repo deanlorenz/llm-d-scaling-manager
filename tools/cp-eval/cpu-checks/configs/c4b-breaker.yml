@@ -1,0 +1,25 @@
+# C4b: circuit breaker. Simulator with --failure-injection-rate=50 (server_error). The breaker opens on the
+# failure rate; question: does only stage 0 end (FAILED) and stage 1 still run, or does the whole run stop?
+circuit_breakers:
+  - name: errors
+    metrics:
+      matches: ["error != null"]
+    triggers:
+      - {type: rate_over_window, window_sec: 5, threshold: 0.3, min_samples: 10}
+api: {type: completion, streaming: true}
+server: {type: vllm, model_name: Qwen/Qwen3-0.6B, base_url: "http://cp-eval-sim:8000", ignore_eos: true}
+tokenizer: {pretrained_model_name_or_path: Qwen/Qwen3-0.6B}
+data:
+  type: random
+  input_distribution: {min: 150, max: 250, mean: 200, std_dev: 20}
+  output_distribution: {min: 20, max: 20, mean: 20, std_dev: 0}
+load:
+  type: poisson
+  base_seed: 12345
+  num_workers: 2
+  worker_max_concurrency: 1000
+  request_timeout: 900
+  circuit_breakers: [errors]
+  stages:
+    - {rate: 5, duration: 60}
+    - {rate: 2, duration: 30}

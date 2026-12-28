@@ -1,0 +1,103 @@
+# cp-eval guard: namespace-scoped RBAC + CronJob. Apply with: oc -n <NS> apply -f guard.yaml
+# The guard script is mounted from ConfigMap cp-eval-guard-script (created by install.sh).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cp-eval-guard
+  labels: {cp-eval/managed: "true", cp-eval/part: guard}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cp-eval-guard
+  labels: {cp-eval/managed: "true", cp-eval/part: guard}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, patch]
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    verbs: [get, patch, update]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cp-eval-guard
+  labels: {cp-eval/managed: "true", cp-eval/part: guard}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cp-eval-guard}
+subjects:
+  - {kind: ServiceAccount, name: cp-eval-guard}
+---
+# Renewer identity (used only by an in-cluster renewer pod): may renew the lease, nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cp-eval-renewer
+  labels: {cp-eval/managed: "true", cp-eval/part: guard}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cp-eval-renewer
+  labels: {cp-eval/managed: "true", cp-eval/part: guard}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [cp-eval-run]
+    verbs: [get, patch, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cp-eval-renewer
+  labels: {cp-eval/managed: "true", cp-eval/part: guard}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cp-eval-renewer}
+subjects:
+  - {kind: ServiceAccount, name: cp-eval-renewer}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cp-eval-guard
+  labels: {cp-eval/managed: "true", cp-eval/part: guard}
+spec:
+  schedule: "*/1 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 30
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    metadata:
+      labels: {cp-eval/managed: "true", cp-eval/part: guard}
+    spec:
+      activeDeadlineSeconds: 50
+      backoffLimit: 0
+      template:
+        metadata:
+          labels: {cp-eval/managed: "true", cp-eval/part: guard}
+        spec:
+          serviceAccountName: cp-eval-guard
+          restartPolicy: Never
+          containers:
+            - name: guard
+              # the cluster's own `oc` CLI image (imagestream openshift/cli:latest resolved to its digest;
+              # the internal registry service is not reachable on this cluster)
+              image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:890ded20c72f81acaba090d483e20f5c9171ee8c336aa00d70492443336ae79a
+              command: [/bin/sh, /guard/guard.sh]
+              env:
+                - name: NS
+                  valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {cpu: 200m, memory: 128Mi}
+              volumeMounts:
+                - {name: script, mountPath: /guard}
+          volumes:
+            - name: script
+              configMap: {name: cp-eval-guard-script}

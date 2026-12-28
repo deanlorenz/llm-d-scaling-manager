@@ -1,0 +1,23 @@
+# C6: client capacity (R9). Fast simulator with room for thousands of concurrent requests:
+#   --max-num-seqs=5000 --time-to-first-token=100ms --inter-token-latency=10ms
+# Ramp the offered rate; each stage is cut when the client falls behind its schedule (queued > 200).
+# Long-ish prompts (mean 2000 tokens) because building prompts costs client CPU.
+api: {type: completion, streaming: true}
+server: {type: vllm, model_name: Qwen/Qwen3-0.6B, base_url: "http://cp-eval-sim:8000", ignore_eos: true}
+tokenizer: {pretrained_model_name_or_path: Qwen/Qwen3-0.6B}
+data:
+  type: random
+  input_distribution: {min: 1000, max: 3000, mean: 2000, std_dev: 400}
+  output_distribution: {min: 100, max: 100, mean: 100, std_dev: 0}
+load:
+  type: poisson
+  base_seed: 12345
+  num_workers: 8
+  worker_max_concurrency: 2000
+  request_timeout: 900
+  stages:
+    - {rate: 50, stop_condition: "(t >= 60) | (queued > 200)"}
+    - {rate: 100, stop_condition: "(t >= 60) | (queued > 200)"}
+    - {rate: 200, stop_condition: "(t >= 60) | (queued > 200)"}
+    - {rate: 400, stop_condition: "(t >= 60) | (queued > 200)"}
+    - {rate: 800, stop_condition: "(t >= 60) | (queued > 200)"}

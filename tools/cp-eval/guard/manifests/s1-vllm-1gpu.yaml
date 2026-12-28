@@ -1,0 +1,41 @@
+# S1 T11: one real vLLM pod, 1 GPU, tiny model. Starts at 0 replicas; only a run with a live lease scales it up.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cp-eval-t11-vllm
+  labels: {cp-eval/managed: "true", cp-eval/gpu: "true", cp-eval/part: s1}
+spec:
+  replicas: 0
+  strategy: {type: Recreate}          # never surge: a restart must not need extra GPUs
+  selector: {matchLabels: {app: cp-eval-t11-vllm}}
+  template:
+    metadata:
+      labels: {app: cp-eval-t11-vllm, cp-eval/managed: "true", cp-eval/part: s1}
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: vllm
+          image: docker.io/vllm/vllm-openai:v0.26.0
+          command: [vllm, serve]
+          args: [Qwen/Qwen3-0.6B, --tensor-parallel-size=1, --max-model-len=4096,
+                 "--disable-access-log-for-endpoints=/health,/metrics,/v1/models"]
+          env:
+            - name: HF_TOKEN
+              valueFrom: {secretKeyRef: {name: llm-d-hf-token, key: HF_TOKEN}}
+            - {name: USER, value: llm-d}
+          ports: [{containerPort: 8000, name: modelserver}]
+          resources:
+            requests: {cpu: "4", memory: 24Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "8", memory: 32Gi, nvidia.com/gpu: "1"}
+          readinessProbe: {httpGet: {path: /v1/models, port: modelserver}, periodSeconds: 5, timeoutSeconds: 2}
+          startupProbe: {httpGet: {path: /v1/models, port: modelserver}, initialDelaySeconds: 15, periodSeconds: 15, failureThreshold: 60}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+            - {name: cache, mountPath: /.cache}
+            - {name: triton, mountPath: /.triton}
+            - {name: config, mountPath: /.config}
+      volumes:
+        - {name: shm, emptyDir: {medium: Memory, sizeLimit: 4Gi}}
+        - {name: cache, emptyDir: {}}
+        - {name: triton, emptyDir: {}}
+        - {name: config, emptyDir: {}}

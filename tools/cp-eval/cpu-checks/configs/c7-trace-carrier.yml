@@ -1,0 +1,17 @@
+# C7: trace file larger than one ConfigMap, carried in chunks (run-ip.sh TRACE=), replayed with trace_replay.
+# Checks: the joined file is intact (sha256), every row is sent once at its timestamp, the run ends after the last row.
+api: {type: completion, streaming: true}
+server: {type: vllm, model_name: Qwen/Qwen3-0.6B, base_url: "http://cp-eval-sim:8000", ignore_eos: true}
+tokenizer: {pretrained_model_name_or_path: Qwen/Qwen3-0.6B}
+data:
+  type: random
+  trace: {file: /data/c7-trace.jsonl.gz, format: Mooncake, block_size: 128}
+load:
+  type: trace_replay
+  trace: {file: /data/c7-trace.jsonl.gz, format: Mooncake}
+  base_seed: 12345
+  num_workers: 4
+  worker_max_concurrency: 1000
+  request_timeout: 300
+  stages:
+    - {rate: 1, duration: 150}   # rate is ignored under trace_replay (the trace sets the send times)

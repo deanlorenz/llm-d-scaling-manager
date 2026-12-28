@@ -1,0 +1,16 @@
+{
+  "_note": "Example only: every number here is made up. Real specs derived from production data stay in git-ignored .session/data/.",
+  "seed": 7,
+  "block_size": 128,
+  "length_scale": 1.0,
+  "max_input_tokens": 8000,
+  "isl": {"hist": [[256, 50], [1024, 300], [2048, 650], [4096, 900], [8192, 1000], [null, 1000]], "min": 16},
+  "osl": {"lognormal": {"mean": 200, "cv": 0.6}, "min": 1, "max": 1024},
+  "prefix": {"hit_target": 0.8, "p_new": 0.1, "live_contexts": 200, "groups": 5,
+             "system_prefix_tokens": 512, "hit_spread": 20},
+  "arrivals": {"steps": [
+    {"rate": 2, "duration_s": 120, "gap_s": 30},
+    {"rate": 4, "duration_s": 300, "gap_s": 60},
+    {"rate": 8, "duration_s": 300, "gap_s": 60}
+  ]}
+}

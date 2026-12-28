@@ -1,0 +1,22 @@
+# cp-eval overrides for the llm-d router (standalone chart), layered LAST on top of upstream
+#   guides/recipes/router/base.values.yaml and guides/pd-disaggregation/router/pd-disaggregation.values.yaml
+# Install (namespace-scoped only):
+#   helm install pd-disaggregation oci://ghcr.io/llm-d/charts/llm-d-router-standalone --version v0 \
+#     -n $NS -f base.values.yaml -f pd-disaggregation.values.yaml -f router-values.yaml
+router:
+  monitoring:
+    prometheus:
+      auth:
+        enabled: false     # avoids the chart's ClusterRole/ClusterRoleBinding (tokenreviews); EPP runs --metrics-endpoint-auth=false
+  epp:
+    image:
+      # pinned: upstream uses :main
+      digest: sha256:d9ef44d3f4b0ca4919cf54951e0c0678d587e5323abf4dc204aeb94bd2ad7469   # :main on 2026-12-25
+      pullPolicy: IfNotPresent
+    resources:
+      requests: {cpu: "1", memory: 2Gi}
+      limits: {memory: 4Gi}
+  proxy:
+    resources:
+      requests: {cpu: "1", memory: 1Gi}
+      limits: {memory: 2Gi}
