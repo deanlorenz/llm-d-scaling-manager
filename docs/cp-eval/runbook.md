@@ -14,7 +14,8 @@ This runbook takes a production metrics export and produces a load test with the
 | a place to run the client | a namespace where you can create a Job and ConfigMaps, and which can reach the endpoint. The client is [inference-perf](https://github.com/kubernetes-sigs/inference-perf), pinned to commit 867ee5d by image digest. Give it 8 CPUs and 16 GiB to start with |
 | a Hugging Face token (optional) | a Secret with the key `HF_TOKEN`, if the tokenizer has to be downloaded |
 | server metrics | the vLLM engine metrics (and the router's, if any) in a Prometheus that you can export a time window from. The P/D role must be in the label `llm_d_ai_role` (`prefill`, `decode`). Several series per pod, such as one per DP rank (`engine` label), are summed |
-| an exporter | any tool that writes Prometheus `query_range` JSON as one file per metric per time chunk, named `<metric>.<chunk-start-epoch>.json`, with `vllm:` written as `vllm_`. The BLIS side's export kit (`make-planner-export.sh`) does this. Give it the list `tools/cp-eval/bench/export-metrics-cp-eval.md`, which holds everything `verify.py` reads, plus what the BLIS conversion reads |
+| an exporter | any tool that writes Prometheus `query_range` JSON as one file per metric per time chunk, named `<metric>.<chunk-start-epoch>.json`, with `vllm:` written as `vllm_`. The BLIS side's export kit (`make-planner-export.sh`) does this. Give it the list `tools/cp-eval/bench/export-metrics-cp-eval.md`. It is the kit's default list (what the BLIS conversion reads) plus everything the capacity planner reads (its required, TPOT and TTFT series, the coordinator series, kube-state-metrics) and everything `verify.py` and the comparison read. The kit's default list alone is **not enough** for the capacity planner. For a long production window, `tools/cp-eval/bench/export-metrics-cp-min.md` is the smaller list that still lets the planner answer |
+| a production export (input to §1) | the same: exported with `export-metrics-cp-eval.md` (or at least `export-metrics-cp-min.md`), so that the planner can be trained on it |
 
 **Record the deployment once per configuration:** engine flags for each role, router configuration, image digests, GPU type, and the node of each pod. The export kit writes most of this into `window.txt`, from the files you give it. A run is only comparable with predictions for the configuration it ran on.
 
@@ -91,6 +92,18 @@ Export `EXPORT_FROM_ISO`..`EXPORT_TO_ISO` with the environment's exporter. With 
 PROFILE=<model profile> FROM_ISO=<EXPORT_FROM_ISO> TO_ISO=<EXPORT_TO_ISO> WORK=<dir> \
   bash make-planner-export.sh --f <repo>/tools/cp-eval/bench/export-metrics-cp-eval.md
 ```
+
+**Check the export before you hand it over.** The log's `metric list:` line must name `export-metrics-cp-eval.md` and give its count, not the kit's default 66. Then, in `planner-export-series.txt`, these must be above 0:
+
+| series | why |
+|---|---|
+| `vllm:kv_cache_usage_perc` | the planner finds no replica without it |
+| `vllm:request_prefill_kv_computed_tokens_sum`, `vllm:num_requests_waiting`, `vllm:inter_token_latency_seconds_sum` | the planner's TTFT and TPOT inputs |
+| `llm_d_epp_request_ttft_seconds_bucket`, `llm_d_epp_request_streaming_tpot_seconds_bucket` | the router latency the planner is scored against (if a router runs) |
+| `llm_d_coordinator_request_total`, `llm_d_coordinator_request_ttft_seconds_bucket` | if a coordinator fronts the router: without them the planner refuses the recording (each request passes the router once per phase) |
+| `kube_pod_labels`, `kube_pod_info` | roles and readiness from kube-state-metrics |
+
+A 0 there means the series is not scraped. Fix the scrape (for example a ServiceMonitor for the coordinator) before the next run; a re-export cannot recover it. A metric missing from an export that **is** scraped can be added afterwards: add it to the list, set the profile's `EXPORT_DIR` to the export's folder, and rerun with the same window and chunk size. The kit fetches only what is missing.
 
 Then:
 
