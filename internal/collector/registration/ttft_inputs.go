@@ -8,13 +8,14 @@ import (
 
 // The per-pod series the TTFT model learns from
 // (docs/proposals/analyzer-learner.md, 2.9). They are collected and recorded
-// (domain.ReplicaMetrics, "Recorded for the TTFT model"). Five are read:
+// (domain.ReplicaMetrics, "Recorded for the TTFT model"). Six are read:
 // the saturation analyzer's prefill observation takes QueryQueueMin's busy
-// minutes, and the slo analyzer's TTFT pricing and the what-if CLI take
+// minutes and QueryCapacityQueueMin's queued minutes of a data-parallel pod,
+// and the slo analyzer's TTFT pricing and the what-if CLI take
 // QueryComputedTokensBuckets and QueryAvgKVTransferTime; the slo analyzer's
 // joint TTFT window takes QueryAvgQueueTime and QueryAvgPrefillTime for its
 // queue-free minutes, and the saturation analyzer's prefill busy share
-// subtracts QueryAvgQueueTime where it is read. Those five are issued every
+// subtracts QueryAvgQueueTime where it is read. Those six are issued every
 // cycle in a namespace with a TTFT target (collector ReadTTFTInputsIn); the
 // rest only while recording.
 //
@@ -86,6 +87,18 @@ const (
 	// ranks as QueryQueueLength sums their peaks; SGLang num_queue_reqs, a
 	// max over duplicate series as its QueryQueueLength takes it.
 	QueryQueueMin = "queue_min"
+
+	// QueryCapacityQueueMin is QueryQueueMin restricted to the requests that
+	// wait for scheduling capacity (vLLM's
+	// num_requests_waiting_by_reason{reason="capacity"}, v0.20.0 and later,
+	// the series QueryCapacityQueueLength reads the peak of): each rank's
+	// least over the last minute, summed over the instance's ranks. Above
+	// zero, some rank waited for capacity at every sample of the minute. The
+	// prefill observation reads it on a pod of several data-parallel ranks,
+	// where a capacity wait one rank held for one sample is not the pod at
+	// its capacity (prefill.Cycle.QueueByCapacity). vLLM only: registered
+	// once, under its bare name, like QueryCapacityQueueLength.
+	QueryCapacityQueueMin = "capacity_queue_min"
 
 	// QueryPrefillTimeBuckets, QueryDecodeTimeBuckets and
 	// QueryKVTransferTimeBuckets are the per-request timing histograms per
@@ -230,6 +243,14 @@ func registerTTFTInputQueries(registry *source.QueryList) {
 		Template:    sglangRankSum(`min_over_time(sglang:num_queue_reqs{namespace="{{.namespace}}"}[` + TTFTInputWindow + `])`),
 		Params:      []string{source.ParamNamespace},
 		Description: "Least queue length per pod over the last minute (SGLang)",
+	})
+	registry.MustRegister(source.QueryTemplate{
+		Name: QueryCapacityQueueMin,
+		Type: source.QueryTypePromQL,
+		Template: `sum by (model_name, instance, pod) (max by (model_name, instance, pod, engine) (` +
+			`min_over_time(vllm:num_requests_waiting_by_reason{namespace="{{.namespace}}",reason="capacity"}[` + TTFTInputWindow + `])))`,
+		Params:      []string{source.ParamNamespace},
+		Description: "Least queue length per pod over the last minute, requests waiting for scheduling capacity only, each rank's least summed (vLLM only)",
 	})
 
 	registry.MustRegister(source.QueryTemplate{

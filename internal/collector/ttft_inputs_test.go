@@ -130,6 +130,9 @@ func TestTTFTMeansThroughPrometheusParse(t *testing.T) {
 		// Not a mean, but read under the same rule: a zero is a queue that
 		// emptied in the minute, a NaN or an absent series no reading.
 		{"QueueMin", registration.QueryQueueMin, func(m domain.ReplicaMetrics) (float64, bool) { return m.QueueMin, m.QueueMinKnown }},
+		{"CapacityQueueMin", registration.QueryCapacityQueueMin, func(m domain.ReplicaMetrics) (float64, bool) {
+			return m.CapacityQueueMin, m.CapacityQueueMinKnown
+		}},
 	}
 	for _, mean := range means {
 		t.Run(mean.name, func(t *testing.T) {
@@ -328,5 +331,21 @@ func TestMergePodInstances_QueueMin(t *testing.T) {
 	got = collapseToPods([]domain.ReplicaMetrics{rank(2, true), rank(0, false)})[0]
 	if got.QueueMinKnown || got.QueueMin != 0 {
 		t.Errorf("a rank without one left the pod one: %v (known %v)", got.QueueMin, got.QueueMinKnown)
+	}
+}
+
+// CapacityQueueMin merges as QueueMin does: each rank's least summed, known
+// only when every rank read one.
+func TestMergePodInstances_CapacityQueueMin(t *testing.T) {
+	rank := func(v float64, known bool) domain.ReplicaMetrics {
+		return domain.ReplicaMetrics{PodName: "p", ModelID: "m", CapacityQueueMin: v, CapacityQueueMinKnown: known}
+	}
+	got := collapseToPods([]domain.ReplicaMetrics{rank(0, true), rank(1, true), rank(0, true)})[0]
+	if !got.CapacityQueueMinKnown || got.CapacityQueueMin != 1 {
+		t.Errorf("CapacityQueueMin = %v (known %v), want 1 known", got.CapacityQueueMin, got.CapacityQueueMinKnown)
+	}
+	got = collapseToPods([]domain.ReplicaMetrics{rank(1, true), rank(0, false)})[0]
+	if got.CapacityQueueMinKnown || got.CapacityQueueMin != 0 {
+		t.Errorf("a rank without one left the pod one: %v (known %v)", got.CapacityQueueMin, got.CapacityQueueMinKnown)
 	}
 }

@@ -128,7 +128,7 @@ func TestTTFTInputQueries(t *testing.T) {
 
 	// vLLM alone publishes these: one registration, under the bare name, so
 	// an SGLang fleet asks the vLLM query and gets no series.
-	for _, name := range []string{QueryAvgPrefillTime, QueryAvgKVTransferTime, QueryTPOTBuckets} {
+	for _, name := range []string{QueryAvgPrefillTime, QueryAvgKVTransferTime, QueryTPOTBuckets, QueryCapacityQueueMin} {
 		if IsEngineSpecific(name) {
 			t.Errorf("%s is vLLM-only and must not be engine-specific", name)
 		}
@@ -168,6 +168,25 @@ func TestQueueMinQuery(t *testing.T) {
 		if strings.Contains(q, "max_over_time") || strings.Contains(q, "by_reason") {
 			t.Errorf("QueueMin must read the whole gauge at its least: %s", q)
 		}
+	}
+}
+
+// CapacityQueueMin is the capacity part of QueueMin: vLLM's per-reason
+// waiting gauge with reason "capacity", each rank (engine) at its least over
+// the minute, summed over the pod's ranks. Above zero, some rank waited for
+// capacity at every sample: not the peak capacity_queue_length reads.
+func TestCapacityQueueMinQuery(t *testing.T) {
+	v := builtQueries(t, inferenceengine.EngineVLLM, QueryCapacityQueueMin)[QueryCapacityQueueMin]
+	for _, want := range []string{
+		"sum by (model_name, instance, pod) (max by (model_name, instance, pod, engine) (min_over_time(",
+		`vllm:num_requests_waiting_by_reason{namespace="ns",reason="capacity"}[1m]`,
+	} {
+		if !strings.Contains(v, want) {
+			t.Errorf("CapacityQueueMin lacks %q: %s", want, v)
+		}
+	}
+	if strings.Contains(v, "max_over_time") {
+		t.Errorf("CapacityQueueMin must read each rank at its least, not its peak: %s", v)
 	}
 }
 

@@ -215,8 +215,10 @@ type Cycle struct {
 	// QueueByCapacity reads a row as queued, for V_P's busy minutes and its
 	// peak under a queue, by the part of its waiting count that waits for
 	// scheduling capacity (domain.ReplicaMetrics.CapacityQueueLength) where
-	// the engine publishes it, not by the whole count (queuedForCapacity;
-	// saturation.SwitchPrefillQueueByCapacity).
+	// the engine publishes it, not by the whole count; on a pod of several
+	// data-parallel ranks, by that part's least over the minute
+	// (domain.ReplicaMetrics.CapacityQueueMin) where it was read
+	// (queuedForCapacity; saturation.SwitchPrefillQueueByCapacity).
 	QueueByCapacity bool
 	// FBusyMinutes takes f, and f at each pod count, from the busiest
 	// minutes only (busiestMinutes), not from every minute
@@ -889,8 +891,24 @@ func requestRate(rm domain.ReplicaMetrics) (float64, bool) {
 // The peak under a queue, which needs no QueueMin, is not weakened. The test
 // is per row: a pod without the series keeps its whole count. The low-load
 // test of a keeps the whole count on purpose: a deferred wait is latency.
+//
+// On a pod of several data-parallel ranks, with byCapacity and the capacity
+// part's least over the minute read (domain.ReplicaMetrics.
+// CapacityQueueMinKnown), it is that least above zero instead: some rank
+// waited for capacity at every sample of the minute. The peak is the sum
+// over the ranks of each rank's busiest sample, so one rank that held a
+// request for one sample reads the whole pod queued, and such brief waits
+// on one rank come and go on a pod whose ranks run far under capacity:
+// counted, the peak under a queue reads the load the pod served as its
+// capacity, as the deferred wait did above. With it, a busy minute of such a
+// pod is one where some rank waited for capacity at every sample, and the
+// peak under a queue runs over such minutes only. A single-rank pod keeps
+// the peak: its one rank waiting is the pod waiting.
 func queuedForCapacity(rm domain.ReplicaMetrics, byCapacity bool) bool {
 	if byCapacity && rm.CapacityQueueKnown {
+		if rm.Ranks() > 1 && rm.CapacityQueueMinKnown {
+			return rm.CapacityQueueMin > 0
+		}
 		return rm.CapacityQueueLength > 0
 	}
 	return rm.QueueLength > 0

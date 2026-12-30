@@ -527,6 +527,8 @@ func (c *ReplicaMetricsCollector) attributeInstance(
 		AvgKVTransferTimeKnown: data.avgKVTransferTimeKnown,
 		QueueMin:               data.queueMin,
 		QueueMinKnown:          data.queueMinKnown,
+		CapacityQueueMin:       data.capacityQueueMin,
+		CapacityQueueMinKnown:  data.capacityQueueMinKnown,
 		TPOTBuckets:            sortedBuckets[domain.LatencyBucket](data.tpotBuckets),
 		// The cache tiers, as read (domain.ReplicaMetrics, "Recorded for the
 		// cache tiers").

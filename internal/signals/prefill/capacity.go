@@ -27,7 +27,9 @@ import (
 //     over BusyWindow and the queued minutes over Retention, so the two
 //     counts are not compared (Estimate).
 //  2. The peak under a queue: the highest rate sustained over PeakRun
-//     minutes, each with a queue on some sample, the pod's own or the
+//     minutes, each with a queue on some sample (on a data-parallel pod
+//     with Cycle.QueueByCapacity, on every sample of some rank:
+//     queuedForCapacity), the pod's own or the
 //     router's flow-control queue (Cycle.RouterHeld), where flow control
 //     holds the wait the engine would otherwise queue, and none with decode
 //     back-pressuring prefill (Cycle.DownstreamSaturated, the test busy

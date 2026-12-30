@@ -71,6 +71,9 @@ var agnosticReplicaQueries = []string{
 	// vLLM's waiting count split by reason; SGLang publishes no reason.
 	registration.QueryCapacityQueueLength,
 	registration.QueryMaxRankCapacityQueueLength,
+	// and its least over the minute, for the TTFT model's prefill
+	// observation (registration/ttft_inputs.go).
+	registration.QueryCapacityQueueMin,
 	// vLLM's KV fetches whose KV has landed (v0.32.0 and later); SGLang
 	// publishes no such stage.
 	registration.QueryLandedQueueLength,
@@ -224,6 +227,7 @@ func TimingQueries() []string {
 // nothing pays for them.
 var ttftReadReplicaQueries = map[string]bool{
 	registration.QueryQueueMin:              true,
+	registration.QueryCapacityQueueMin:      true,
 	registration.QueryComputedTokensBuckets: true,
 	registration.QueryAvgKVTransferTime:     true,
 	registration.QueryAvgQueueTime:          true,

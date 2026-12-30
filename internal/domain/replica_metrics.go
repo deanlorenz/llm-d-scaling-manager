@@ -615,6 +615,17 @@ type ReplicaMetrics struct {
 	// known.
 	QueueMin      float64 `learnrec:"omitzero"`
 	QueueMinKnown bool    `learnrec:"omitzero"`
+	// CapacityQueueMin is QueueMin over the requests that wait for
+	// scheduling capacity only (vLLM num_requests_waiting_by_reason{reason=
+	// "capacity"}, v0.20.0 and later), each rank's least over the minute
+	// summed over the pod's ranks: above zero, some rank waited for capacity
+	// at every sample of the minute. It is the capacity part of QueueMin as
+	// CapacityQueueLength is of QueueLength. The prefill observation reads it
+	// on a pod of several data-parallel ranks (prefill.Cycle.QueueByCapacity).
+	// CapacityQueueMinKnown is set as QueueMinKnown is; an older vLLM, or
+	// SGLang, publishes no such series and leaves it false.
+	CapacityQueueMin      float64 `learnrec:"omitzero"`
+	CapacityQueueMinKnown bool    `learnrec:"omitzero"`
 	// GroupEngines is the engines of a LeaderWorkerSet group whose Pods each
 	// run one, one per Pod, as read before the collector merged them into
 	// this row; nil for any other row. The merged row is the replica, and
