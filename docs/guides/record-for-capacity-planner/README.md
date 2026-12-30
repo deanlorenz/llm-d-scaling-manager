@@ -772,7 +772,9 @@ bin/capacity-planner capture --prometheus http://127.0.0.1:9092 --namespace "${N
 It prints the lookback it derived from the export (the converter's rule) at
 startup and refuses to start if its self-check fails. Its flags, what it reads
 on demand and its limits are in [hack/export-prom/](../../../hack/export-prom/).
-The old path above stays the alternative; both produce the same answers.
+The old path above stays the alternative; both produce the same answers. To run
+against a remote machine, keep the default loopback listener and use an SSH
+port forward.
 
 ### Limits of a manual export
 

@@ -188,6 +188,15 @@ and equal CRC32.
 - CP's capture path only calls `query_range` on the HTTP API (its instant `Query` calls go
   through the CP wrapper to range queries); `/api/v1/query` is provided as well.
 
+## Security
+
+`--listen-any` binds a non-loopback address with no authentication, TLS or rate limiting;
+use it only on trusted networks, and prefer keeping the default loopback listener reached
+through an SSH tunnel. Export member names are limited to one directory level and path
+traversal is refused, but there is no limit on total uncompressed size or member count,
+so inspect exports from untrusted sources first (as the guide advises for
+`planner-export.tgz`).
+
 ## Limits and known differences from the old path
 
 - **Engine version pinned**: `github.com/prometheus/prometheus v0.54.1`, the Prometheus
@@ -202,9 +211,13 @@ and equal CRC32.
 - **Auto-lookback uses the first chunk of each metric group only** (the converter uses
   every chunk and merges each series across files). Gaps are taken per series entry within
   that one chunk; the converter's gap multiset also includes boundary-spanning gaps between
-  chunks. Scrape intervals are stationary, so the median matches in practice; pass
-  `--lookback` to set it explicitly. The synthetic parity check asserts the printed
+  chunks. This is a deliberate trade-off: it holds when scrape intervals do not change
+  within the window. When they may have changed (a restart with a new scrape config,
+  relabeling), pass `--lookback` explicitly. The synthetic parity check asserts the printed
   lookback equals the old server's flag before comparing.
+- **At most 65535 samples per series per export file**: the decoded XOR chunk stores its
+  sample count in a 16-bit counter, so a file with more samples in one series is refused
+  with an error naming the series count.
 - The converter's "no sample in N files" refusal is not enforced at startup (it would need
   reading every file); `--preflight` reports it. An export whose files are all empty answers
   queries with empty results.

@@ -204,8 +204,9 @@ versus unsliced evaluation byte for byte.
 - **Lookback and series ends.** No staleness markers are reconstructed; a series that
   ended lingers for up to the lookback, as on the old path.
 - **Auto-lookback** uses the first chunk of each metric group rather than the converter's
-  all-chunks, cross-file merge. Scrape intervals are stationary, so the median matches in
-  practice; passing `--lookback` removes the question entirely, and the check asserts
+  all-chunks, cross-file merge. This is a deliberate trade-off: it holds when scrape
+  intervals do not change within the window. When they may have changed (a restart with a
+  new scrape config, relabeling), pass `--lookback` explicitly. The check asserts
   equality with the old server's flag.
 - **Lazy content checks.** A malformed chunk is refused on its first decode (HTTP 500 at
   query time) instead of at load time as the converter refuses it; `--preflight` checks
@@ -267,6 +268,17 @@ versus unsliced evaluation byte for byte.
   a whole-buffer parser on synthetic documents and error cases.
 - **The zip format is not stream-seekable.** `.tgz` archives are refused and must be
   extracted or repacked; the error says so.
+
+**Upgrading the pinned engine.** Changing the `github.com/prometheus/prometheus` pin needs
+this checklist:
+
+- re-run `hack/check-export-prom.sh` against the matching `promtool` and `prometheus`
+  release (set `PROMTOOL_VERSION` to that release first);
+- re-verify the auto-lookback rule still equals `hack/promjson-to-openmetrics.py`'s rule;
+- re-check the `promql.EngineOpts` in `query.go` against that release's
+  `cmd/prometheus/main.go` server defaults;
+- re-check the HTTP parameter and error mapping in `api.go` against that release's
+  `web/api/v1`.
 
 ## Test plan
 
