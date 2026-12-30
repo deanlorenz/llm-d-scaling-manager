@@ -7,7 +7,7 @@ It is optional; the documented load path (`hack/promjson-to-openmetrics.py` →
 ## Problem
 
 A manual recording (the curl-and-jq path in
-[Record a window](../guides/record-for-capacity-planner/README.md)) is a folder of JSON
+[Record a window](../guides/record-for-capacity-planner/)) is a folder of JSON
 query answers: one file per metric per time chunk, holding the raw samples the planner
 reads. To answer `capacity-planner capture`, the folder has to be turned into something
 that speaks the Prometheus query API. Today that is three steps and two extra binaries:

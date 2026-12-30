@@ -11,7 +11,7 @@ The capacity planner (CP) is unchanged: `capacity-planner capture --prometheus
 http://127.0.0.1:PORT` reads from export-prom as it reads from any Prometheus, and
 produces the same recording as the converter → `promtool tsdb create-blocks-from
 openmetrics` → local Prometheus 2.54.1 path with `--query.lookback-delta`. The
-[record-for-capacity-planner guide](../../docs/guides/record-for-capacity-planner/README.md)
+[record-for-capacity-planner guide](../../docs/guides/record-for-capacity-planner/)
 documents both paths; the converter path stays the alternative.
 
 The design and its parity limits are described in
