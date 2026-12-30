@@ -25,8 +25,12 @@ OLD_PID=
 DIR_PID=
 ZIP_PID=
 cleanup() {
+  local pid
   for pid in "$OLD_PID" "$DIR_PID" "$ZIP_PID"; do
-    [ -n "$pid" ] && kill "$pid" 2>/dev/null
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; fi
+  done
+  for pid in "$OLD_PID" "$DIR_PID" "$ZIP_PID"; do
+    if [ -n "$pid" ]; then wait "$pid" 2>/dev/null; fi
   done
   rm -rf "$TMP"
 }
@@ -42,6 +46,8 @@ freeport() {
 }
 
 wait_http() { # wait_http URL PID LOG [curl-flags...]
+  # Pass -f when the endpoint answers 2xx once ready (Prometheus /-/ready, which
+  # returns 503 while loading); export-prom's / answers 404 by design.
   local url=$1 pid=$2 log=$3
   shift 3
   local _
@@ -124,7 +130,7 @@ if [ "$fail" -eq 0 ]; then
     --storage.tsdb.retention.time=10y --query.lookback-delta="${want_lookback}s" \
     --web.listen-address="127.0.0.1:$OLD_PORT" >"$TMP/prometheus.log" 2>&1 &
   OLD_PID=$!
-  wait_http "http://127.0.0.1:$OLD_PORT/-/ready" "$OLD_PID" "$TMP/prometheus.log" || fail=1
+  wait_http "http://127.0.0.1:$OLD_PORT/-/ready" "$OLD_PID" "$TMP/prometheus.log" -f || fail=1
 fi
 
 # 4. export-prom on the fixture directory, without --lookback: its printed

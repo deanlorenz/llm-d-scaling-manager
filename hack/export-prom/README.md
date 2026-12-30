@@ -100,7 +100,10 @@ Pass `--policy planner-export/policy.yaml` when the export holds the model's sca
 
 ## On-demand reads and the index
 
-The server never parses the entire export unless `--preflight` (or `pack`) is asked to:
+The server parses the export only on demand, with one exception: the startup self-check
+decodes chunks until one has samples, so an all-empty or mostly empty export is read in
+full before it is refused with `self-check: no metric in the export has any sample`.
+`--preflight` and `pack` are the explicit full-scan modes:
 
 - **Index**: file names only. `METRIC.CHUNKSTART.json` (with `:` written as `_` in file
   names; the JSON `__name__` is always used for the metric name), the converter's chunk-set
@@ -111,7 +114,8 @@ The server never parses the entire export unless `--preflight` (or `pack`) is as
 - **Queries**: only the chunks whose time span overlaps what a selector needs are decoded
   (through the LRU cache).
 - **Lookback auto**: one chunk per metric group.
-- **Self-check**: a handful of chunks (typically 2–3 files).
+- **Self-check**: a handful of chunks (typically 2–3 files), or every chunk until one has
+  samples when the export is empty or mostly empty.
 - **Lazy content checks**: status, resultType, every series' `__name__`, native histograms
   and naming agreement within a metric group are validated on the first decode of a chunk
   and surface as HTTP 500 `internal` at query time. `--preflight` performs the same checks
@@ -218,9 +222,14 @@ so inspect exports from untrusted sources first (as the guide advises for
 - **At most 65535 samples per series per export file**: the decoded XOR chunk stores its
   sample count in a 16-bit counter, so a file with more samples in one series is refused
   with an error naming the series count.
-- The converter's "no sample in N files" refusal is not enforced at startup (it would need
-  reading every file); `--preflight` reports it. An export whose files are all empty answers
-  queries with empty results.
+- **An export with no sample at all is refused at startup**, as the converter refuses it:
+  the startup self-check decodes chunks until one has samples, so an all-empty or mostly
+  empty export is read in full before exiting with `self-check: no metric in the export
+  has any sample`. `--preflight` scans every file up front and reports whether any sample
+  exists (`samples: none` when none does).
+- **Range queries are sliced**: each `--slice` piece is evaluated as its own range query,
+  so `@ start` and `@ end` refer to that slice's bounds rather than the whole query's.
+  Pass `--slice 0` for single-query semantics. (The planner sends no `@`.)
 - **Permissive-only divergences from the 2.54.1 server**: no `ActiveQueryTracker`, so no
   default 20-concurrent-query cap; the 2-minute timeout and 50,000,000 max-samples apply
   per slice of a `query_range`; lazy decode errors surface at query time rather than at

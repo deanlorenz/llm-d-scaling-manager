@@ -17,7 +17,7 @@ import (
 // histogram_quantile over _bucket, sum/avg/max/count by, max/min/avg_over_time,
 // label_replace, and on / or / unless, group_left, or with label_replace,
 // __name__=~ regex selectors, comparison filters, ratios, and plain selectors
-// read through the lookback. The shim's answers must equal the upstream
+// read through the lookback. export-prom's answers must equal the upstream
 // engine over teststorage loaded with the same samples.
 func TestQueryParityWithTestStorage(t *testing.T) {
 	dir, metrics := buildMainSynthExport(t)
@@ -90,7 +90,7 @@ func TestQueryParityWithTestStorage(t *testing.T) {
 			}
 			got, _, closeGot, err := qs.evalRange(ctx, expr, start, end, step, promql.NewPrometheusQueryOpts(false, 0))
 			if err != nil {
-				t.Errorf("slice=%s %s: shim error: %v", slice, expr, err)
+				t.Errorf("slice=%s %s: export-prom error: %v", slice, expr, err)
 				continue
 			}
 			gotCanon := canonicalMatrix(got)
@@ -102,7 +102,7 @@ func TestQueryParityWithTestStorage(t *testing.T) {
 	}
 }
 
-// TestInstantQueryParity checks instant queries through the shim match the
+// TestInstantQueryParity checks instant queries through export-prom match the
 // reference engine over teststorage.
 func TestInstantQueryParity(t *testing.T) {
 	dir, metrics := buildMainSynthExport(t)
@@ -136,7 +136,7 @@ func TestInstantQueryParity(t *testing.T) {
 		}
 		got, _, closeGot, err := qs.evalInstant(ctx, expr, ts, promql.NewPrometheusQueryOpts(false, 0))
 		if err != nil {
-			t.Errorf("%s: shim error: %v", expr, err)
+			t.Errorf("%s: export-prom error: %v", expr, err)
 			continue
 		}
 		gotVec, ok := got.(promql.Vector)
@@ -144,7 +144,7 @@ func TestInstantQueryParity(t *testing.T) {
 			if closeGot != nil {
 				closeGot()
 			}
-			t.Errorf("%s: shim returned %s", expr, got.Type())
+			t.Errorf("%s: export-prom returned %s", expr, got.Type())
 			continue
 		}
 		gotMap := map[string]canonicalSample{}
@@ -345,7 +345,7 @@ func TestCounterResetInsideAndAcrossChunks(t *testing.T) {
 		}
 		got, _, closeGot, err := qs.evalRange(ctx, expr, start, end, 15*time.Second, nil)
 		if err != nil {
-			t.Fatalf("shim: %v", err)
+			t.Fatalf("export-prom: %v", err)
 		}
 		gotCanon := canonicalMatrix(got)
 		if closeGot != nil {

@@ -51,7 +51,9 @@ labels or series API calls.
   2.54.1) and reproduces the old path's lookback, deduplication and refusals.
 - Bounded, on-demand reads. The tool indexes a folder from file names and reads only the
   chunks a query (or one of a few startup checks) needs. It never parses the whole export
-  unless asked to with `--preflight` or `pack`.
+  unless asked to with `--preflight` or `pack`, with one exception: when no chunk near the
+  start has samples, the startup self-check reads chunks until one does, so an all-empty
+  or mostly empty export is read in full before it is refused.
 - Bounded memory that does not grow with the window length: chunked decoding, a
   byte-bounded cache of compact decoded chunks, a cap on concurrent decodes, and a Go
   runtime soft memory limit.
@@ -208,11 +210,14 @@ versus unsliced evaluation byte for byte.
   intervals do not change within the window. When they may have changed (a restart with a
   new scrape config, relabeling), pass `--lookback` explicitly. The check asserts
   equality with the old server's flag.
-- **Lazy content checks.** A malformed chunk is refused on its first decode (HTTP 500 at
-  query time) instead of at load time as the converter refuses it; `--preflight` checks
-  everything up front. Likewise, the converter's "no sample in any file" refusal is not
-  enforced at startup unless `--preflight` runs; an all-empty export answers queries with
-  empty results.
+- **Lazy content checks and empty exports.** A malformed chunk is refused on its first
+  decode (HTTP 500 at query time) instead of at load time as the converter refuses it;
+  `--preflight` checks everything up front. An export in which no chunk has any sample is
+  refused at startup, as the converter refuses it, with `self-check: no metric in the
+  export has any sample`: the startup self-check reads chunks until one has samples, so an
+  all-empty or mostly empty export is read in full before the refusal. `--preflight` scans
+  every file up front and reports whether any sample exists (`samples: none` when none
+  does).
 - **Engine version is pinned.** Prometheus 3 engines differ at range-window boundaries
   (left-open ranges); parity is against 2.54.1 only.
 - **Permissive-only differences from the 2.54.1 server:** no global cap on concurrent
@@ -299,8 +304,3 @@ this checklist:
   the planner's query shapes against both servers and compares parsed JSON (labels,
   timestamps, float64 bits, NaN = NaN), checks the packed zip answers identically, and
   covers refusals. It also builds, vets and tests the nested module.
-- **Panel branch.** The change is checked on both `main` and the capacity planner panel
-  branch: the diff applies and the same checks pass there.
-- **Local sanity on a real window (not committed).** A one-hour capture and generate
-  through the tool on a real export, under the memory cap, compared with a recording made
-  by the existing path: float noise only, no key differences.
