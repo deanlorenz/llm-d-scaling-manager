@@ -134,6 +134,7 @@ var agnosticReplicaQueries = []string{
 // and are cut down to the model like the engine-specific ones: the TTFT
 // inputs vLLM alone publishes.
 var ttftAgnosticQueries = []string{
+	registration.QueryCapacityQueueMin,
 	registration.QueryAvgPrefillTime,
 	registration.QueryAvgKVTransferTime,
 	registration.QueryTPOTBuckets,
