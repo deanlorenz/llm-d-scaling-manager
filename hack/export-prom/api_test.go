@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -229,32 +230,39 @@ func TestHTTPNotFoundAndMethod(t *testing.T) {
 	}
 }
 
-func TestHTTPInternalErrorOnLazyDecode(t *testing.T) {
+func TestStartupRefusesMalformedFile(t *testing.T) {
 	startSec := synthT0Ms / 1000
 	dir := t.TempDir()
 	writeExportFile(t, dir, "bad_metric", startSec, []synthSeries{{
 		Labels:  map[string]string{"pod": "p1"},
 		Samples: []synthSample{{T: synthT0Ms, V: 1}},
 	}})
-	writeRawMember(t, dir, exportFileName("bad_metric", startSec+900),
+	badFile := exportFileName("bad_metric", startSec+900)
+	writeRawMember(t, dir, badFile,
 		[]byte(`{"status":"error","error":"boom","data":{"resultType":"matrix","result":[]}}`))
-	srv, _ := newTestAPI(t, dir, "")
-	form := url.Values{
-		"query": {"bad_metric"},
-		"start": {"1700000000"},
-		"end":   {"1700000900"},
-		"step":  {"15"},
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
 	}
-	rr := doRequest(srv, http.MethodGet, "/api/v1/query_range", form)
-	if rr.Code != 500 {
-		t.Fatalf("status = %d, want 500 (body %s)", rr.Code, rr.Body.String())
+	oldStderr := os.Stderr
+	os.Stderr = w
+	rc := runServer([]string{"--dir", dir, "--listen", "127.0.0.1:0"})
+	os.Stderr = oldStderr
+	w.Close()
+	out, readErr := io.ReadAll(r)
+	r.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
 	}
-	resp := decodeResponse(t, rr)
-	if resp["errorType"] != "internal" {
-		t.Errorf("errorType = %v, want internal", resp["errorType"])
+	if rc != 1 {
+		t.Fatalf("exit = %d, want 1 (stderr: %s)", rc, out)
 	}
-	if msg, _ := resp["error"].(string); !strings.Contains(msg, "the query did not succeed: boom") {
-		t.Errorf("error = %q, want lazy decode error", msg)
+	if !strings.Contains(string(out), badFile) {
+		t.Errorf("startup stderr does not name %s: %s", badFile, out)
+	}
+	if !strings.Contains(string(out), "the query did not succeed: boom") {
+		t.Errorf("startup stderr missing the malformed file error: %s", out)
 	}
 }
 

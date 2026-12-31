@@ -24,12 +24,14 @@ TMP=$(mktemp -d)
 OLD_PID=
 DIR_PID=
 ZIP_PID=
+UNEVEN_OLD_PID=
+UNEVEN_DIR_PID=
 cleanup() {
   local pid
-  for pid in "$OLD_PID" "$DIR_PID" "$ZIP_PID"; do
+  for pid in "$OLD_PID" "$DIR_PID" "$ZIP_PID" "$UNEVEN_OLD_PID" "$UNEVEN_DIR_PID"; do
     if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; fi
   done
-  for pid in "$OLD_PID" "$DIR_PID" "$ZIP_PID"; do
+  for pid in "$OLD_PID" "$DIR_PID" "$ZIP_PID" "$UNEVEN_OLD_PID" "$UNEVEN_DIR_PID"; do
     if [ -n "$pid" ]; then wait "$pid" 2>/dev/null; fi
   done
   rm -rf "$TMP"
@@ -309,7 +311,55 @@ if [ "$fail" -eq 0 ]; then
   fi
 fi
 
-# 8. Refusals match the converter: a missing chunk and a stray .json name.
+# 8. Uneven chunk starts: the fixture with every 120 s chunk also copied to
+# 150 s (starts 0, 120, 150) must still serve a sample at 75 s with a short
+# lookback, matching the old path with the same lookback. Chunk selection
+# prunes by measured sample ranges, not an inferred chunk length (the smallest
+# start gap, 30 s, would have pruned the chunk starting at 0 s).
+if [ "$fail" -eq 0 ]; then
+  uneven="$TMP/uneven"
+  mkdir -p "$uneven"
+  cp "$FIX"/*.json "$uneven/"
+  for f in "$FIX"/*.1700000120.json; do
+    base=$(basename "$f")
+    cp "$f" "$uneven/${base%.1700000120.json}.1700000150.json"
+  done
+  if ! python3 "$CONVERT" -o "$TMP/uneven.om" "$uneven"/*.json 2>"$TMP/uneven-convert.err"; then
+    echo "FAIL: the converter refused the uneven-starts export: $(cat "$TMP/uneven-convert.err")" >&2
+    fail=1
+  elif ! "$PROMTOOL" tsdb create-blocks-from openmetrics "$TMP/uneven.om" "$TMP/tsdb-uneven" >"$TMP/uneven-backfill.log" 2>&1; then
+    echo "FAIL: promtool refused the uneven-starts converter output:" >&2
+    cat "$TMP/uneven-backfill.log" >&2
+    fail=1
+  fi
+fi
+UNEVEN_OLD_PORT=$(freeport)
+UNEVEN_DIR_PORT=$(freeport)
+if [ "$fail" -eq 0 ]; then
+  "$PROMETHEUS" --config.file="$TMP/empty.yml" --storage.tsdb.path="$TMP/tsdb-uneven" \
+    --storage.tsdb.retention.time=10y --query.lookback-delta=20s \
+    --web.listen-address="127.0.0.1:$UNEVEN_OLD_PORT" >"$TMP/prometheus-uneven.log" 2>&1 &
+  UNEVEN_OLD_PID=$!
+  wait_http "http://127.0.0.1:$UNEVEN_OLD_PORT/-/ready" "$UNEVEN_OLD_PID" "$TMP/prometheus-uneven.log" -f || fail=1
+  "$TMP/export-prom" --dir "$uneven" --listen "127.0.0.1:$UNEVEN_DIR_PORT" --lookback 20s \
+    >"$TMP/export-prom-uneven.log" 2>&1 &
+  UNEVEN_DIR_PID=$!
+  wait_http "http://127.0.0.1:$UNEVEN_DIR_PORT/" "$UNEVEN_DIR_PID" "$TMP/export-prom-uneven.log" || fail=1
+fi
+if [ "$fail" -eq 0 ]; then
+  uneven_query='kube_pod_labels{pod="synthetic-decode-0"}'
+  fetch_instant "$UNEVEN_OLD_PORT" "$uneven_query" 1700000075 "$TMP/old.uneven.json"
+  fetch_instant "$UNEVEN_DIR_PORT" "$uneven_query" 1700000075 "$TMP/dir.uneven.json"
+  if ! python3 -I "$TMP/compare.py" "uneven-starts instant query" "$TMP/old.uneven.json" "$TMP/dir.uneven.json" 2>"$TMP/cmp.err"; then
+    echo "FAIL: $(cat "$TMP/cmp.err")" >&2
+    fail=1
+  elif ! python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); r=(d.get("data") or {}).get("result") or []; sys.exit(0 if r else 1)' "$TMP/dir.uneven.json"; then
+    echo "FAIL: uneven-starts query returned no sample: $(cat "$TMP/dir.uneven.json")" >&2
+    fail=1
+  fi
+fi
+
+# 9. Refusals match the converter: a missing chunk and a stray .json name.
 bad_missing="$TMP/bad-missing"
 mkdir -p "$bad_missing"
 cp "$FIX"/*.json "$bad_missing/"

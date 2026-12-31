@@ -49,14 +49,14 @@ export-prom --dir <planner-export directory | planner-export.zip> \
 |---|---|
 | `--dir` | Planner export: a directory or a `.zip` archive (required). |
 | `--listen` | Listen address; default `127.0.0.1:9092`. Non-loopback addresses are refused unless `--listen-any` is given. |
-| `--lookback` | Engine lookback delta. Omitted: computed by the converter's rule from the first chunk of each metric group and printed at startup. Given: nothing is read for it. |
+| `--lookback` | Engine lookback delta. Omitted: computed by the converter's rule from the first chunk of each metric group and printed at startup. Given: no lookback scan is run. |
 | `--slice` | `query_range` slice length (default `1h`; `0` disables slicing). |
 | `--cache-mb` | Bound on the decoded-chunk LRU in MB of real accounted bytes: XOR chunk bytes, series metadata, interned label sets and overhead (default `256`; `0` disables caching). |
-| `--max-decodes` | Maximum concurrent chunk decodes (default `4`; at least `1`). Concurrent requests for the same chunk are coalesced by singleflight. |
+| `--max-decodes` | Maximum concurrent chunk decodes and startup index-pass file scans (default `4`; at least `1`). Concurrent requests for the same chunk are coalesced by singleflight. |
 | `--mem-limit-mb` | Go runtime soft memory limit in MB, applied with `debug.SetMemoryLimit` at startup (default `2560`; `0` disables). If `GOMEMLIMIT` is set in the environment, it takes precedence and the flag is ignored. The applied setting is printed at startup. |
 | `--allow-missing-chunks` | Log each missing chunk instead of refusing to start. |
 | `--log-queries FILE` | Append every query request as one JSON line (`endpoint`, `query`, `start`, `end`, `step`, `time`). |
-| `--preflight` | Explicit opt-in full scan: print metric names, chunk count and coverage, series count, sample presence, then exit. |
+| `--preflight` | Explicit opt-in scan: re-read every file for distinct label sets and print metric names, chunk count and measured coverage, series count, sample presence, then exit. |
 
 The server fails fast before listening if the startup self-check fails:
 (1) an instant query on one sample of a counter returns exactly the stored value
@@ -98,28 +98,36 @@ Pass `--policy planner-export/policy.yaml` when the export holds the model's sca
   PKWARE method 20 on the zip reader. Deflate members use the standard library. The
   `exportSource` interface is the seam for another seekable archive format.
 
-## On-demand reads and the index
+## Startup index pass and query reads
 
-The server parses the export only on demand, with one exception: the startup self-check
-decodes chunks until one has samples, so an all-empty or mostly empty export is read in
-full before it is refused with `self-check: no metric in the export has any sample`.
-`--preflight` and `pack` are the explicit full-scan modes:
+At startup, before it listens, the server runs one index pass over the export:
 
-- **Index**: file names only. `METRIC.CHUNKSTART.json` (with `:` written as `_` in file
-  names; the JSON `__name__` is always used for the metric name), the converter's chunk-set
-  check, and one header read per file-name metric group to learn `__name__`. The header
-  scan starts with a 16 KiB prefix, retries with a bounded 256 KiB prefix, and only if the
-  first series still does not end within that falls back to reading that one member in
-  full (still one file per group; query reads remain on demand).
-- **Queries**: only the chunks whose time span overlaps what a selector needs are decoded
-  (through the LRU cache).
+- **Index pass**: list the members and parse each `.json` basename as
+  `METRIC.CHUNKSTART.json` (with `:` written as `_` in file names; the JSON `__name__` is
+  always used for the metric name), apply the converter's chunk-set check (a missing chunk
+  refuses startup unless `--allow-missing-chunks`, which logs each gap), then read every
+  metric file once, streaming. For each file the pass records its measured minimum and
+  maximum sample timestamp over all series, its series count and its sample count. In the
+  same pass it runs the converter's file-level content checks on every file — `status`
+  `success`, `resultType` `matrix`, a `__name__` on every series, no native histograms,
+  and naming agreement between a file's `__name__` and its metric group — and refuses
+  startup naming the file on the first failure. Nothing is retained but the per-file
+  numbers; scans run at most `--max-decodes` at a time, so memory stays bounded while the
+  whole export is read once. A progress line is printed to stderr, and the startup log
+  reports the total time and file count (`indexed N metrics from M files (K chunks) in T`).
+  The pass costs time proportional to the export size, because every file is read once
+  before the server accepts queries.
+- **Queries**: only the chunks whose measured sample range `[min, max]` overlaps what a
+  selector needs are decoded (through the LRU cache). A file with no samples is never
+  selected. Chunk selection never infers a chunk's extent from its file name, so uneven
+  or overlapping chunk starts and samples outside a file's nominal start are served.
 - **Lookback auto**: one chunk per metric group.
 - **Self-check**: a handful of chunks (typically 2–3 files), or every chunk until one has
   samples when the export is empty or mostly empty.
-- **Lazy content checks**: status, resultType, every series' `__name__`, native histograms
-  and naming agreement within a metric group are validated on the first decode of a chunk
-  and surface as HTTP 500 `internal` at query time. `--preflight` performs the same checks
-  over every file up front.
+- **Content checks**: performed on every file during the startup index pass (see above);
+  a malformed file is refused at startup, naming the file, rather than at query time.
+  `--preflight` performs the same checks and then re-reads every file for distinct label
+  sets and the export summary.
 
 ### Memory behavior
 
@@ -131,8 +139,10 @@ Chunks are held compactly and queries read them without copying samples:
   bytes (XOR bytes, series metadata, shared labels and overhead) against `--cache-mb`
   and evicts least-recently-used chunks (and unreferenced label sets) to stay within it.
 - **Streaming decode**: a member is parsed incrementally from the source reader through
-  a fixed-size buffer (never read whole into memory). At most `--max-decodes` decodes run
-  at once, and concurrent requests for one chunk key share a single decode (singleflight).
+  a fixed-size buffer (never read whole into memory), both in the startup index pass and
+  on query decodes. At most `--max-decodes` file scans or chunk decodes run at once, and
+  concurrent requests for one chunk key share a single decode (singleflight). The index
+  pass keeps only per-file numbers, so its memory does not grow with the export.
 - **Direct iterators and clipping**: `Select` returns series whose iterators read the
   cached XOR chunks directly, merging chunk entries in chunk order with the converter's
   dedupe rule (a duplicate timestamp keeps the later chunk, or later series entry within
@@ -141,8 +151,8 @@ Chunks are held compactly and queries read them without copying samples:
 - **Runtime memory limit**: `--mem-limit-mb` (default `2560`) sets Go's soft memory limit
   with `debug.SetMemoryLimit` unless `GOMEMLIMIT` is present in the environment; the
   startup log prints the limit in effect. It is a GC target, not a hard allocation cap.
-- `--preflight` and `pack` remain the explicit full-scan modes; `--preflight` streams
-  each member through the same parser rather than buffering whole members.
+- `pack` remains an explicit full-scan mode; `--preflight` re-reads each member for
+  label sets, streaming through the same parser rather than buffering whole members.
 
 The unit tests include synthetic tests for these mechanisms (singleflight, bounded
 decode concurrency, clipping, cross-chunk dedupe through iterators, LRU byte accounting,
@@ -226,17 +236,15 @@ so inspect exports from untrusted sources first (as the guide advises for
   sample count in a 16-bit counter, so a file with more samples in one series is refused
   with an error naming the series count.
 - **An export with no sample at all is refused at startup**, as the converter refuses it:
-  the startup self-check decodes chunks until one has samples, so an all-empty or mostly
-  empty export is read in full before exiting with `self-check: no metric in the export
-  has any sample`. `--preflight` scans every file up front and reports whether any sample
-  exists (`samples: none` when none does).
+  the startup index pass reads every file once and the startup self-check then exits with
+  `self-check: no metric in the export has any sample`. `--preflight` reports whether any
+  sample exists (`samples: none` when none does).
 - **Range queries are sliced**: each `--slice` piece is evaluated as its own range query,
   so `@ start` and `@ end` refer to that slice's bounds rather than the whole query's.
   Pass `--slice 0` for single-query semantics. (The planner sends no `@`.)
 - **Permissive-only divergences from the 2.54.1 server**: no `ActiveQueryTracker`, so no
   default 20-concurrent-query cap; the 2-minute timeout and 50,000,000 max-samples apply
-  per slice of a `query_range`; lazy decode errors surface at query time rather than at
-  startup (see on-demand reads).
+  per slice of a `query_range`.
 - 404 bodies are JSON, not the server's plain-text `404 page not found`.
 - Native histograms are refused.
 - The capacity planner's `capture` is not byte-stable across runs of its own: it sums

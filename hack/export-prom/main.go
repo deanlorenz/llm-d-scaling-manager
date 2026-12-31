@@ -94,7 +94,7 @@ func runServer(args []string) int {
 	}
 	defer src.Close()
 
-	idx, err := buildIndex(src, dir, allowMissing, os.Stderr)
+	idx, err := buildIndexWithDecodes(src, dir, allowMissing, maxDecodes, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "export-prom: %v\n", err)
 		return 1
@@ -125,8 +125,8 @@ func runServer(args []string) int {
 		printLookback(os.Stderr, res)
 	}
 	fmt.Fprintf(os.Stderr, "export-prom: lookback %ds\n", int64(lookback/time.Second))
-	fmt.Fprintf(os.Stderr, "export-prom: indexed %d metrics from %d files (%d chunks, chunk length %s)\n",
-		len(idx.names), idx.totalFiles, len(idx.chunkStarts), chunkLenString(idx))
+	fmt.Fprintf(os.Stderr, "export-prom: indexed %d metrics from %d files (%d chunks) in %s\n",
+		len(idx.names), idx.totalFiles, len(idx.chunkStarts), idx.indexDuration.Round(time.Millisecond))
 	applyMemoryLimit(memLimitMB, os.LookupEnv, debug.SetMemoryLimit, os.Stderr)
 
 	store := newExportStoreWithDecodes(src, idx, cacheMB, lookback, maxDecodes)
@@ -207,15 +207,8 @@ func checkLoopback(addr string, allowAny bool) error {
 	return nil
 }
 
-func chunkLenString(idx *exportIndex) string {
-	if idx.chunkLenMs > 0 {
-		return fmt.Sprintf("%ds", idx.chunkLenMs/1000)
-	}
-	return "unknown"
-}
-
-// runPreflight is the explicit opt-in full scan: it reads every member,
-// validates every series and prints the export summary.
+// runPreflight is the explicit opt-in full scan: it reads every member to
+// collect distinct label sets and prints the export summary.
 func runPreflight(src exportSource, idx *exportIndex, out io.Writer) error {
 	keys := make([]string, 0, len(idx.groups))
 	for k := range idx.groups {
@@ -252,11 +245,15 @@ func runPreflight(src exportSource, idx *exportIndex, out io.Writer) error {
 	for _, n := range idx.names {
 		fmt.Fprintf(out, "  %s\n", n)
 	}
-	from := time.UnixMilli(idx.coverageFrom).UTC()
-	to := time.UnixMilli(idx.coverageTo).UTC()
-	fmt.Fprintf(out, "chunks: %d (chunk length %s; coverage %d..%d, %s .. %s)\n",
-		len(idx.chunkStarts), chunkLenString(idx), idx.coverageFrom/1000, idx.coverageTo/1000,
-		from.Format(time.RFC3339), to.Format(time.RFC3339))
+	if idx.hasCoverage {
+		from := time.UnixMilli(idx.coverageFrom).UTC()
+		to := time.UnixMilli(idx.coverageTo).UTC()
+		fmt.Fprintf(out, "chunks: %d (measured coverage %d..%d, %s .. %s)\n",
+			len(idx.chunkStarts), idx.coverageFrom/1000, idx.coverageTo/1000,
+			from.Format(time.RFC3339), to.Format(time.RFC3339))
+	} else {
+		fmt.Fprintf(out, "chunks: %d (no measured coverage: no samples)\n", len(idx.chunkStarts))
+	}
 	fmt.Fprintf(out, "files: %d\n", idx.totalFiles)
 	fmt.Fprintf(out, "series: %d\n", len(series))
 	if !anySamples {

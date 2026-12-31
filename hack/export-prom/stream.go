@@ -623,6 +623,7 @@ type streamOptions struct {
 	wantSamples    bool
 	wantLabels     bool
 	wantGaps       bool
+	wantExtent     bool
 	expectedMetric string
 	cache          *chunkCache
 	onLabelSet     func(labels.Labels)
@@ -631,6 +632,7 @@ type streamOptions struct {
 type streamResult struct {
 	Metric      string
 	SeriesCount int
+	SampleCount int64
 	HasSamples  bool
 	Gaps        map[int64]int64
 	Series      []compactSeries
@@ -909,6 +911,47 @@ func parseValuesTimestampsStream(s *streamScanner, ts []int64) ([]int64, bool) {
 	}
 }
 
+// parseValuesExtentStream reads a values array without keeping samples: it
+// counts them and returns the minimum and maximum timestamps (ms).
+func parseValuesExtentStream(s *streamScanner) (count int64, minT, maxT int64, any bool) {
+	s.expect('[')
+	if c := s.need(); c == ']' {
+		s.advance()
+		return 0, 0, 0, false
+	}
+	for {
+		s.expect('[')
+		f := s.parseNumber()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			s.failf("invalid sample timestamp")
+		}
+		t := int64(f * 1000)
+		s.expect(',')
+		s.skipValue()
+		s.expect(']')
+		if !any {
+			minT, maxT, any = t, t, true
+		} else {
+			if t < minT {
+				minT = t
+			}
+			if t > maxT {
+				maxT = t
+			}
+		}
+		count++
+		switch s.need() {
+		case ',':
+			s.advance()
+		case ']':
+			s.advance()
+			return count, minT, maxT, any
+		default:
+			s.failf("invalid JSON: expected ',' or ']' at byte %d", s.off)
+		}
+	}
+}
+
 func normalizeSamples(samples []sample) []sample {
 	if len(samples) == 0 {
 		return samples
@@ -968,6 +1011,23 @@ func (b *streamBuilder) parseSeries(s *streamScanner) {
 			switch {
 			case b.opts.wantSamples:
 				b.samples, hasSamples = parseValuesSamplesStream(s, b.samples)
+			case b.opts.wantExtent:
+				var minT, maxT int64
+				var n int64
+				n, minT, maxT, hasSamples = parseValuesExtentStream(s)
+				b.res.SampleCount += n
+				if hasSamples {
+					if !b.res.hasBounds {
+						b.res.MinT, b.res.MaxT, b.res.hasBounds = minT, maxT, true
+					} else {
+						if minT < b.res.MinT {
+							b.res.MinT = minT
+						}
+						if maxT > b.res.MaxT {
+							b.res.MaxT = maxT
+						}
+					}
+				}
 			case b.opts.wantGaps:
 				b.ts, hasSamples = parseValuesTimestampsStream(s, b.ts)
 			default:
@@ -1020,6 +1080,8 @@ seriesDone:
 		}
 		if b.res.Metric == "" {
 			b.res.Metric = metricName
+		} else if metricName != b.res.Metric {
+			panic(parseError{msg: fmt.Sprintf("series __name__ %q does not match this metric's name %q", metricName, b.res.Metric)})
 		}
 	}
 	b.res.SeriesCount++

@@ -4,12 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"path"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
 )
@@ -91,8 +93,11 @@ func normalizeMembers(members []sourceMember) ([]logicalMember, error) {
 type chunkRef struct {
 	logical string
 	raw     string
-	startMs int64
-	endMs   int64
+	startMs int64 // file-name chunk start (ms)
+	minT    int64 // measured minimum sample timestamp (ms); valid when samples > 0
+	maxT    int64 // measured maximum sample timestamp (ms); valid when samples > 0
+	samples int64 // measured sample count in this file
+	series  int   // measured series count in this file
 	size    int64
 }
 
@@ -109,20 +114,67 @@ type groupInfo struct {
 }
 
 type exportIndex struct {
-	label        string
-	metrics      map[string]*metricIndex
-	names        []string
-	groups       map[string]*groupInfo
-	chunkStarts  []int64 // ms, sorted unique
-	chunkLenMs   int64
-	totalFiles   int
-	coverageFrom int64
-	coverageTo   int64
+	label         string
+	metrics       map[string]*metricIndex
+	names         []string
+	groups        map[string]*groupInfo
+	chunkStarts   []int64 // ms, sorted unique file-name chunk starts
+	totalFiles    int
+	coverageFrom  int64
+	coverageTo    int64
+	hasCoverage   bool
+	indexDuration time.Duration
 }
 
-// buildIndex is the startup index pass: file names only, plus the JSON
-// header (prefix) of one file per file-name metric group to learn __name__.
+type indexJob struct {
+	group   string
+	lm      logicalMember
+	startMs int64
+}
+
+type indexScanResult struct {
+	metric      string
+	seriesCount int
+	sampleCount int64
+	minT        int64
+	maxT        int64
+	err         error
+}
+
+// scanIndexFile streams one metric file once, validating the converter's
+// file-level checks on it and recording its measured sample extent and counts.
+func scanIndexFile(src exportSource, raw string) (indexScanResult, error) {
+	rc, err := src.Open(raw)
+	if err != nil {
+		return indexScanResult{}, err
+	}
+	defer rc.Close()
+	parsed, err := parseMemberStream(rc, streamOptions{wantLabels: true, wantExtent: true})
+	if err != nil {
+		return indexScanResult{}, err
+	}
+	return indexScanResult{
+		metric:      parsed.Metric,
+		seriesCount: parsed.SeriesCount,
+		sampleCount: parsed.SampleCount,
+		minT:        parsed.MinT,
+		maxT:        parsed.MaxT,
+	}, nil
+}
+
+// buildIndex is the startup index pass with the default decode concurrency.
 func buildIndex(src exportSource, label string, allowMissing bool, logw io.Writer) (*exportIndex, error) {
+	return buildIndexWithDecodes(src, label, allowMissing, 4, logw)
+}
+
+// buildIndexWithDecodes is the startup index pass: it reads every metric file
+// once, streaming, recording each file's measured sample timestamp range,
+// series count and sample count, and validates the converter's file-level
+// checks (status, resultType, __name__, no native histograms, naming
+// agreement within a file-name metric group) on every file. maxDecodes bounds
+// concurrent file scans; only the per-file numbers are retained.
+func buildIndexWithDecodes(src exportSource, label string, allowMissing bool, maxDecodes int, logw io.Writer) (*exportIndex, error) {
+	start := time.Now()
 	members, err := src.List()
 	if err != nil {
 		return nil, err
@@ -195,82 +247,118 @@ func buildIndex(src exportSource, label string, allowMissing bool, logw io.Write
 		}
 	}
 
-	// Chunk length from the spacing of consecutive chunk starts (the smallest
-	// positive gap, so a missing chunk in the middle does not inflate it).
-	var chunkLenMs int64
-	if len(startsSec) >= 2 {
-		minGap := int64(math.MaxInt64)
-		for i := 1; i < len(startsSec); i++ {
-			if g := startsSec[i] - startsSec[i-1]; g > 0 && g < minGap {
-				minGap = g
+	// Read every metric file once, in bounded parallelism, recording only the
+	// per-file numbers.
+	jobs := make([]indexJob, 0, len(lm))
+	jobsByGroup := make(map[string][]int, len(keys))
+	for _, k := range keys {
+		for _, s := range startsSec {
+			pm, ok := byKey[k][s]
+			if !ok {
+				continue
 			}
+			jobsByGroup[k] = append(jobsByGroup[k], len(jobs))
+			jobs = append(jobs, indexJob{group: k, lm: pm.lm, startMs: s * 1000})
 		}
-		if minGap != math.MaxInt64 {
-			chunkLenMs = minGap * 1000
+	}
+	results := make([]indexScanResult, len(jobs))
+	if len(jobs) > 0 {
+		workers := maxDecodes
+		if workers < 1 {
+			workers = 1
 		}
+		if workers > len(jobs) {
+			workers = len(jobs)
+		}
+		if logw != nil {
+			fmt.Fprintf(logw, "export-prom: indexing %d files...\n", len(jobs))
+		}
+		const progressEvery = 1000
+		var done atomic.Int64
+		var logMu sync.Mutex
+		jobCh := make(chan int)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for ji := range jobCh {
+					res, err := scanIndexFile(src, jobs[ji].lm.raw)
+					if err != nil {
+						res = indexScanResult{err: err}
+					}
+					results[ji] = res
+					n := done.Add(1)
+					if logw != nil && (n%progressEvery == 0 || n == int64(len(jobs))) {
+						logMu.Lock()
+						fmt.Fprintf(logw, "export-prom: indexing: %d/%d files\n", n, len(jobs))
+						logMu.Unlock()
+					}
+				}
+			}()
+		}
+		for ji := range jobs {
+			jobCh <- ji
+		}
+		close(jobCh)
+		wg.Wait()
 	}
 
 	idx := &exportIndex{
 		label:       label,
 		metrics:     map[string]*metricIndex{},
 		groups:      map[string]*groupInfo{},
-		chunkLenMs:  chunkLenMs,
 		totalFiles:  len(lm),
 		chunkStarts: make([]int64, 0, len(startsSec)),
 	}
 	for _, s := range startsSec {
 		idx.chunkStarts = append(idx.chunkStarts, s*1000)
 	}
-	if len(idx.chunkStarts) > 0 {
-		idx.coverageFrom = idx.chunkStarts[0]
-		idx.coverageTo = idx.chunkStarts[len(idx.chunkStarts)-1]
-		if chunkLenMs > 0 {
-			idx.coverageTo += chunkLenMs
-		}
-	}
 
 	for _, k := range keys {
-		chunks := make([]chunkRef, 0, len(byKey[k]))
-		for _, s := range startsSec {
-			pm, ok := byKey[k][s]
-			if !ok {
-				continue
+		chunks := make([]chunkRef, 0, len(jobsByGroup[k]))
+		var groupName string
+		for _, ji := range jobsByGroup[k] {
+			job := jobs[ji]
+			res := results[ji]
+			if res.err != nil {
+				return nil, fmt.Errorf("%s: %w", job.lm.raw, res.err)
 			}
-			endMs := int64(math.MaxInt64)
-			if chunkLenMs > 0 {
-				endMs = s*1000 + chunkLenMs
+			if res.metric != "" {
+				if groupName == "" {
+					groupName = res.metric
+				} else if res.metric != groupName {
+					return nil, fmt.Errorf("%s: series __name__ %q does not match this metric's name %q",
+						job.lm.raw, res.metric, groupName)
+				}
 			}
 			chunks = append(chunks, chunkRef{
-				logical: pm.lm.logical,
-				raw:     pm.lm.raw,
-				startMs: s * 1000,
-				endMs:   endMs,
-				size:    pm.lm.size,
+				logical: job.lm.logical,
+				raw:     job.lm.raw,
+				startMs: job.startMs,
+				minT:    res.minT,
+				maxT:    res.maxT,
+				samples: res.sampleCount,
+				series:  res.seriesCount,
+				size:    job.lm.size,
 			})
-		}
-		g := &groupInfo{fileKey: k, chunks: chunks}
-		// Read the JSON __name__ from one file of the group: the lowest-start
-		// chunk, stepping over empty-result chunks (tiny headers) until one
-		// has a series.
-		for _, ref := range chunks {
-			info, err := readHeaderFromSource(src, ref.raw, ref.size)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", ref.raw, err)
-			}
-			if err := validateHeader(info); err != nil {
-				return nil, fmt.Errorf("%s: %w", ref.raw, err)
-			}
-			if info.Empty {
-				continue
-			}
-			if info.FirstName != "" {
-				g.name = info.FirstName
-				break
+			if res.sampleCount > 0 {
+				if !idx.hasCoverage {
+					idx.coverageFrom, idx.coverageTo, idx.hasCoverage = res.minT, res.maxT, true
+				} else {
+					if res.minT < idx.coverageFrom {
+						idx.coverageFrom = res.minT
+					}
+					if res.maxT > idx.coverageTo {
+						idx.coverageTo = res.maxT
+					}
+				}
 			}
 		}
+		g := &groupInfo{fileKey: k, name: groupName, chunks: chunks}
 		idx.groups[k] = g
 		if g.name == "" {
-			continue // an all-empty group: no series to serve
+			continue // an empty-result group: no series to serve
 		}
 		if prev, dup := idx.metrics[g.name]; dup {
 			return nil, fmt.Errorf("file-name metric groups %q and %q both name the metric %q; "+
@@ -280,6 +368,7 @@ func buildIndex(src exportSource, label string, allowMissing bool, logw io.Write
 		idx.names = append(idx.names, g.name)
 	}
 	sort.Strings(idx.names)
+	idx.indexDuration = time.Since(start)
 	return idx, nil
 }
 

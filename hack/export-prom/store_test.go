@@ -8,20 +8,22 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
 )
 
 type countingSource struct {
 	exportSource
-	opens int
+	opens atomic.Int64
 }
 
 func (c *countingSource) Open(name string) (io.ReadCloser, error) {
-	c.opens++
+	c.opens.Add(1)
 	return c.exportSource.Open(name)
 }
 
@@ -49,7 +51,7 @@ func (t *trackingReadCloser) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func TestIndexReadsOneHeaderPerGroup(t *testing.T) {
+func TestIndexReadsEveryFileOnce(t *testing.T) {
 	dir := t.TempDir()
 	starts := []int64{synthT0Ms/1000 - 900, synthT0Ms / 1000, synthT0Ms/1000 + 900}
 	for _, metric := range []string{"a_gauge", "b_gauge", "c_gauge"} {
@@ -73,8 +75,23 @@ func TestIndexReadsOneHeaderPerGroup(t *testing.T) {
 	if len(idx.names) != 3 {
 		t.Errorf("metrics = %d, want 3", len(idx.names))
 	}
-	if cs.opens != 3 {
-		t.Errorf("index opened %d files, want 3 (one header per metric group)", cs.opens)
+	if got := cs.opens.Load(); got != 9 {
+		t.Errorf("index opened %d files, want 9 (every metric file once during indexing)", got)
+	}
+	if !idx.hasCoverage {
+		t.Fatalf("index has no measured coverage")
+	}
+	if idx.coverageFrom != starts[0]*1000+1000 || idx.coverageTo != starts[2]*1000+1000 {
+		t.Errorf("coverage = %d..%d, want %d..%d", idx.coverageFrom, idx.coverageTo,
+			starts[0]*1000+1000, starts[2]*1000+1000)
+	}
+	for i, ref := range idx.groups["a_gauge"].chunks {
+		if ref.minT != starts[i]*1000+1000 || ref.maxT != starts[i]*1000+1000 {
+			t.Errorf("chunk %d measured extent = %d..%d, want %d", i, ref.minT, ref.maxT, starts[i]*1000+1000)
+		}
+		if ref.samples != 1 || ref.series != 1 {
+			t.Errorf("chunk %d counts = %d samples, %d series; want 1, 1", i, ref.samples, ref.series)
+		}
 	}
 }
 
@@ -196,7 +213,7 @@ func writeRawMember(t *testing.T, dir, name string, content []byte) {
 	}
 }
 
-func TestLazyContentChecksSurfaceAtQuery(t *testing.T) {
+func TestContentChecksRefusedAtIndex(t *testing.T) {
 	startSec := synthT0Ms / 1000
 	secondStart := startSec + 900
 	goodSeries := []synthSeries{{Labels: map[string]string{"pod": "p1"}, Samples: []synthSample{{T: synthT0Ms, V: 1}}}}
@@ -259,22 +276,22 @@ func TestLazyContentChecksSurfaceAtQuery(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writeExportFile(t, dir, "bad_name_metric", startSec, goodSeries)
-			writeRawMember(t, dir, exportFileName("bad_name_metric", secondStart), tc.raw())
+			badFile := exportFileName("bad_name_metric", secondStart)
+			writeRawMember(t, dir, badFile, tc.raw())
 			src, err := openSource(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer src.Close()
-			idx, err := buildIndex(src, dir, false, io.Discard)
-			if err != nil {
-				t.Fatalf("buildIndex should succeed on lazy checks, got: %v", err)
+			_, err = buildIndex(src, dir, false, io.Discard)
+			if err == nil {
+				t.Fatalf("buildIndex should refuse the malformed file at startup")
 			}
-			store := newExportStore(src, idx, 64, 240*time.Second)
-			qs := newQueryState(store, 240*time.Second, time.Hour)
-			_, _, _, err = qs.evalRange(context.Background(), "bad_name_metric",
-				time.UnixMilli(synthT0Ms), time.UnixMilli(secondStart*1000+60_000), 15*time.Second, nil)
-			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
-				t.Errorf("query error = %v, want substring %q", err, tc.wantSub)
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("index error = %v, want substring %q", err, tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), badFile) {
+				t.Errorf("index error = %v, want the offending file %q named", err, badFile)
 			}
 		})
 	}
@@ -615,4 +632,174 @@ func TestLRUEviction(t *testing.T) {
 	if small.Get("big") != nil {
 		t.Errorf("oversized chunk should not be cached")
 	}
+}
+
+func instantScalar(t *testing.T, qs *queryState, expr string, tsMs int64) float64 {
+	t.Helper()
+	v, _, closeV, err := qs.evalInstant(context.Background(), expr, time.UnixMilli(tsMs), nil)
+	if err != nil {
+		t.Fatalf("%s at %d: %v", expr, tsMs, err)
+	}
+	if closeV != nil {
+		defer closeV()
+	}
+	vec, ok := v.(promql.Vector)
+	if !ok {
+		t.Fatalf("%s returned %s, want a vector", expr, v.Type())
+	}
+	if len(vec) != 1 {
+		t.Fatalf("%s at %d returned %d samples, want 1", expr, tsMs, len(vec))
+	}
+	return vec[0].F
+}
+
+func TestUnevenChunkStartsServeSamples(t *testing.T) {
+	startSec := synthT0Ms / 1000
+	dir := t.TempDir()
+	// Starts 0, 120 and 150 s: the smallest gap (30 s) is not the chunk
+	// length, so the removed inference would have given the first chunk an
+	// end of 30 s and pruned it for a query at 75 s.
+	writeExportFile(t, dir, "uneven_gauge", startSec, []synthSeries{{
+		Labels:  map[string]string{"pod": "p1"},
+		Samples: []synthSample{{T: synthT0Ms + 75_000, V: 1}},
+	}})
+	second := []synthSeries{{Labels: map[string]string{"pod": "p1"}, Samples: []synthSample{{T: synthT0Ms + 120_000, V: 2}}}}
+	writeExportFile(t, dir, "uneven_gauge", startSec+120, second)
+	writeExportFile(t, dir, "uneven_gauge", startSec+150, second)
+	qs := newTestQueryState(t, dir, 20*time.Second, time.Hour)
+	if got := instantScalar(t, qs, "uneven_gauge", synthT0Ms+75_000); got != 1 {
+		t.Errorf("value at 75s = %v, want 1 (chunk at start 0 served)", got)
+	}
+	if got := instantScalar(t, qs, "uneven_gauge", synthT0Ms+120_000); got != 2 {
+		t.Errorf("value at 120s = %v, want 2", got)
+	}
+}
+
+func TestOverlappingChunkExtentsBothServed(t *testing.T) {
+	startSec := synthT0Ms / 1000
+	dir := t.TempDir()
+	writeExportFile(t, dir, "overlap_gauge", startSec, []synthSeries{{
+		Labels:  map[string]string{"pod": "a"},
+		Samples: []synthSample{{T: synthT0Ms, V: 1}, {T: synthT0Ms + 100_000, V: 2}},
+	}})
+	// The second chunk starts 900 s later but carries samples at 50 s and
+	// 900 s, so its measured range overlaps the first chunk's.
+	writeExportFile(t, dir, "overlap_gauge", startSec+900, []synthSeries{{
+		Labels:  map[string]string{"pod": "b"},
+		Samples: []synthSample{{T: synthT0Ms + 50_000, V: 10}, {T: synthT0Ms + 900_000, V: 20}},
+	}})
+	qs := newTestQueryState(t, dir, 240*time.Second, time.Hour)
+	if got := instantScalar(t, qs, "sum(overlap_gauge)", synthT0Ms+60_000); got != 11 {
+		t.Errorf("sum at 60s = %v, want 11 (a=1 from chunk 0, b=10 from chunk 1)", got)
+	}
+	if got := instantScalar(t, qs, "sum(overlap_gauge)", synthT0Ms+900_000); got != 20 {
+		t.Errorf("sum at 900s = %v, want 20 (chunk 0 out of lookback)", got)
+	}
+}
+
+func TestSampleBeforeFileNameStartServed(t *testing.T) {
+	startSec := synthT0Ms / 1000
+	dir := t.TempDir()
+	// The only file is named for a chunk starting at 900 s but holds a sample
+	// at 800 s; the measured minT, not the file name, decides selection.
+	writeExportFile(t, dir, "early_gauge", startSec+900, []synthSeries{{
+		Labels:  map[string]string{"pod": "p1"},
+		Samples: []synthSample{{T: synthT0Ms + 800_000, V: 5}},
+	}})
+	qs := newTestQueryState(t, dir, 20*time.Second, time.Hour)
+	if got := instantScalar(t, qs, "early_gauge", synthT0Ms+800_000); got != 5 {
+		t.Errorf("value at 800s = %v, want 5", got)
+	}
+}
+
+func TestEmptyFilesNeverSelected(t *testing.T) {
+	startSec := synthT0Ms / 1000
+	t.Run("empty chunk beside a sample chunk", func(t *testing.T) {
+		dir := t.TempDir()
+		writeExportFile(t, dir, "mixed_gauge", startSec, nil)
+		writeExportFile(t, dir, "mixed_gauge", startSec+900, []synthSeries{{
+			Labels:  map[string]string{"pod": "p1"},
+			Samples: []synthSample{{T: synthT0Ms + 900_000, V: 7}},
+		}})
+		base, err := openSource(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer base.Close()
+		cs := &countingSource{exportSource: base}
+		idx, err := buildIndex(cs, dir, false, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !idx.hasCoverage || idx.coverageFrom != synthT0Ms+900_000 || idx.coverageTo != synthT0Ms+900_000 {
+			t.Errorf("coverage = %d..%d (has=%v), want only the non-empty file's extremum",
+				idx.coverageFrom, idx.coverageTo, idx.hasCoverage)
+		}
+		refs := idx.groups["mixed_gauge"].chunks
+		if len(refs) != 2 {
+			t.Fatalf("chunks = %d, want 2", len(refs))
+		}
+		if refs[0].samples != 0 || refs[1].samples != 1 {
+			t.Fatalf("samples = %d, %d; want 0, 1", refs[0].samples, refs[1].samples)
+		}
+		store := newExportStore(cs, idx, 64, 240*time.Second)
+		before := cs.opens.Load()
+		q, err := store.Querier(synthT0Ms, synthT0Ms+1_000_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := labels.NewMatcher(labels.MatchEqual, "__name__", "mixed_gauge")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ss := q.Select(context.Background(), false, nil, m)
+		for ss.Next() {
+		}
+		if err := ss.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if got := cs.opens.Load() - before; got != 1 {
+			t.Errorf("Select opened %d files, want 1 (the empty chunk must not be decoded)", got)
+		}
+	})
+	t.Run("all files empty", func(t *testing.T) {
+		dir := t.TempDir()
+		writeExportFile(t, dir, "empty_gauge", startSec, nil)
+		writeExportFile(t, dir, "empty_gauge", startSec+900, nil)
+		base, err := openSource(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer base.Close()
+		cs := &countingSource{exportSource: base}
+		idx, err := buildIndex(cs, dir, false, io.Discard)
+		if err != nil {
+			t.Fatalf("buildIndex on empty files: %v", err)
+		}
+		if idx.hasCoverage {
+			t.Errorf("hasCoverage = true on an all-empty export")
+		}
+		if len(idx.names) != 0 {
+			t.Errorf("names = %v, want none", idx.names)
+		}
+		store := newExportStore(cs, idx, 64, 240*time.Second)
+		before := cs.opens.Load()
+		q, err := store.Querier(synthT0Ms, synthT0Ms+1_000_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := labels.NewMatcher(labels.MatchEqual, "__name__", "empty_gauge")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ss := q.Select(context.Background(), false, nil, m)
+		for ss.Next() {
+		}
+		if err := ss.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if got := cs.opens.Load() - before; got != 0 {
+			t.Errorf("Select on an all-empty export opened %d files, want 0", got)
+		}
+	})
 }

@@ -13,8 +13,8 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
-// exportStore is the file-backed storage.Queryable. It never reads a member
-// until a query selects it.
+// exportStore is the file-backed storage.Queryable. Queries read only the
+// chunks whose measured [min,max] sample range overlaps the selector's window.
 type exportStore struct {
 	src      exportSource
 	idx      *exportIndex
@@ -158,7 +158,7 @@ func (q *exportQuerier) Select(ctx context.Context, _ bool, hints *storage.Selec
 			if err := ctx.Err(); err != nil {
 				return &errSeriesSet{err: promql.ErrStorage{Err: err}}
 			}
-			if ref.endMs < from || ref.startMs > to {
+			if ref.samples == 0 || ref.maxT < from || ref.minT > to {
 				continue
 			}
 			ch, err := q.store.getChunk(mi, ref)
@@ -246,7 +246,7 @@ func (q *exportQuerier) seriesLabelsInRange(matchers []*labels.Matcher) ([]label
 			continue
 		}
 		for _, ref := range mi.chunks {
-			if ref.endMs < q.mint || ref.startMs > q.maxt {
+			if ref.samples == 0 || ref.maxT < q.mint || ref.minT > q.maxt {
 				continue
 			}
 			ch, err := q.store.getChunk(mi, ref)
