@@ -43,7 +43,7 @@ func runServer(args []string) int {
 	fs.StringVar(&dir, "dir", "", "planner-export directory or .zip archive (required)")
 	fs.StringVar(&listen, "listen", "127.0.0.1:9092", "listen address (loopback only unless --listen-any)")
 	fs.BoolVar(&listenAny, "listen-any", false, "allow a non-loopback listen address")
-	fs.StringVar(&lookbackStr, "lookback", "", "lookback delta (default: computed from the first chunk of each metric group)")
+	fs.StringVar(&lookbackStr, "lookback", "", "lookback delta (default: converter's rule from the pooled gap histogram measured over all files)")
 	fs.DurationVar(&sliceDur, "slice", time.Hour, "query_range slice length (0 disables slicing)")
 	fs.IntVar(&cacheMB, "cache-mb", 256, "decoded-chunk LRU size in MB of real accounted bytes (0 disables caching)")
 	fs.IntVar(&maxDecodes, "max-decodes", 4, "maximum concurrent chunk decodes")
@@ -99,6 +99,7 @@ func runServer(args []string) int {
 		fmt.Fprintf(os.Stderr, "export-prom: %v\n", err)
 		return 1
 	}
+	idx.report(os.Stderr)
 	if preflight {
 		if err := runPreflight(src, idx, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "export-prom: preflight: %v\n", err)
@@ -125,6 +126,7 @@ func runServer(args []string) int {
 		printLookback(os.Stderr, res)
 	}
 	fmt.Fprintf(os.Stderr, "export-prom: lookback %ds\n", int64(lookback/time.Second))
+	warnLookback(os.Stderr, idx, lookback)
 	fmt.Fprintf(os.Stderr, "export-prom: indexed %d metrics from %d files (%d chunks) in %s\n",
 		len(idx.names), idx.totalFiles, len(idx.chunkStarts), idx.indexDuration.Round(time.Millisecond))
 	applyMemoryLimit(memLimitMB, os.LookupEnv, debug.SetMemoryLimit, os.Stderr)
@@ -136,6 +138,7 @@ func runServer(args []string) int {
 		return 1
 	}
 	fmt.Fprintln(os.Stderr, "export-prom: self-check ok")
+	idx.banner(os.Stderr)
 
 	var qlog *queryRequestLogger
 	if logQueries != "" {

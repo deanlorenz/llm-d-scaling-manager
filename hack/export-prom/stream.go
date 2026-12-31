@@ -627,6 +627,8 @@ type streamOptions struct {
 	expectedMetric string
 	cache          *chunkCache
 	onLabelSet     func(labels.Labels)
+	measure        *fileMeasure
+	fileName       string
 }
 
 type streamResult struct {
@@ -691,6 +693,12 @@ func parseMemberStream(r io.Reader, opts streamOptions) (res *streamResult, err 
 	}()
 	if err = b.parse(s); err != nil {
 		return nil, err
+	}
+	// Drain to EOF requiring only whitespace: this catches trailing data and
+	// makes the zip reader verify the member's CRC.
+	s.ws()
+	if c, ok := s.peek(); ok {
+		panic(parseError{msg: fmt.Sprintf("trailing data after JSON object at byte %d: unexpected byte %q", s.off, c)})
 	}
 	if s.ioErr != nil {
 		err = fmt.Errorf("reading member: %w", s.ioErr)
@@ -837,7 +845,32 @@ func (b *streamBuilder) parseMetricLabels(s *streamScanner, pairs *[]labels.Labe
 		k := s.parseString()
 		s.expect(':')
 		v := s.parseString()
-		*pairs = append(*pairs, labels.Label{Name: k, Value: v})
+		nk, kn := replaceInvalidUTF8(k)
+		nv, vn := replaceInvalidUTF8(v)
+		if m := b.opts.measure; m != nil && kn+vn > 0 {
+			m.invalidUTF8.observe(int64(kn+vn), "%s: label %q=%q had %d invalid UTF-8 sequence(s) normalized",
+				m.fileName, nk, nv, kn+vn)
+		}
+		k, v = nk, nv
+		// Python's json.load builds a dict: a duplicate key keeps the last
+		// value, so do the same and count/report it rather than keeping two
+		// labels with the same name.
+		replaced := false
+		for i := range *pairs {
+			if (*pairs)[i].Name == k {
+				old := (*pairs)[i].Value
+				(*pairs)[i].Value = v
+				replaced = true
+				if m := b.opts.measure; m != nil {
+					m.dupJSONKeys.observe(1, "%s: duplicate label key %q: %q -> %q (last key wins)",
+						m.fileName, k, old, v)
+				}
+				break
+			}
+		}
+		if !replaced {
+			*pairs = append(*pairs, labels.Label{Name: k, Value: v})
+		}
 		if k == "__name__" {
 			*metricName = v
 			*hasName = true
@@ -854,7 +887,7 @@ func (b *streamBuilder) parseMetricLabels(s *streamScanner, pairs *[]labels.Labe
 	}
 }
 
-func parseValuesSamplesStream(s *streamScanner, samples []sample) ([]sample, bool) {
+func (b *streamBuilder) parseValuesSamplesStream(s *streamScanner, samples []sample) ([]sample, bool) {
 	s.expect('[')
 	if c := s.need(); c == ']' {
 		s.advance()
@@ -867,6 +900,7 @@ func parseValuesSamplesStream(s *streamScanner, samples []sample) ([]sample, boo
 			s.failf("invalid sample timestamp")
 		}
 		t := int64(f * 1000)
+		b.opts.measure.noteSample(f, t)
 		s.expect(',')
 		v := s.parseValueFloat()
 		s.expect(']')
@@ -983,10 +1017,12 @@ func (b *streamBuilder) parseSeries(s *streamScanner) {
 	b.samples = b.samples[:0]
 	b.ts = b.ts[:0]
 	var (
-		metricName string
-		hasName    bool
-		hasSamples bool
-		hasHist    bool
+		metricName  string
+		hasName     bool
+		hasSamples  bool
+		hasHist     bool
+		sawValues   bool
+		sawValueKey bool
 	)
 	for {
 		s.ws()
@@ -1008,9 +1044,10 @@ func (b *streamBuilder) parseSeries(s *streamScanner) {
 				s.skipValue()
 			}
 		case "values":
+			sawValues = true
 			switch {
 			case b.opts.wantSamples:
-				b.samples, hasSamples = parseValuesSamplesStream(s, b.samples)
+				b.samples, hasSamples = b.parseValuesSamplesStream(s, b.samples)
 			case b.opts.wantExtent:
 				var minT, maxT int64
 				var n int64
@@ -1039,6 +1076,9 @@ func (b *streamBuilder) parseSeries(s *streamScanner) {
 					s.advance()
 				}
 			}
+		case "value":
+			sawValueKey = true
+			s.skipValue()
 		case "histograms":
 			s.expect('[')
 			if c := s.need(); c != ']' {
@@ -1084,43 +1124,93 @@ seriesDone:
 			panic(parseError{msg: fmt.Sprintf("series __name__ %q does not match this metric's name %q", metricName, b.res.Metric)})
 		}
 	}
+	// Prometheus treats an empty label value as absent: drop empty-valued
+	// labels on load, after keeping the raw label set for collision reporting.
+	var rawLabelSig string
+	if b.opts.wantLabels {
+		rawLabelSig = labels.New(b.pairs...).String()
+		canon := make([]labels.Label, 0, len(b.pairs))
+		for _, l := range b.pairs {
+			if l.Value == "" && l.Name != "__name__" {
+				continue
+			}
+			canon = append(canon, l)
+		}
+		b.pairs = canon
+	}
+	if m := b.opts.measure; m != nil && b.opts.wantLabels && (sawValueKey || !sawValues) {
+		reason := `series has no "values" key`
+		if sawValueKey {
+			reason = `series has "value" instead of "values"`
+		}
+		m.malformedSeries.observe(1, "%s: series %s: %s", m.fileName, labels.New(b.pairs...).String(), reason)
+	}
 	b.res.SeriesCount++
 	if hasSamples {
 		b.res.HasSamples = true
 	}
 	if b.opts.wantSamples {
-		samples := normalizeSamples(b.samples)
 		lset := labels.EmptyLabels()
 		if b.opts.wantLabels {
 			lset = labels.New(b.pairs...)
 		}
-		var entry *labelSet
-		if b.opts.cache != nil {
-			entry = b.opts.cache.internLabels(lset)
-			b.entries = append(b.entries, entry)
-		} else {
-			key := lset.String()
-			entry = &labelSet{lset: lset, key: key, size: labelSetSize(lset, key)}
+		if m := b.opts.measure; m != nil && b.opts.wantLabels {
+			lstr := lset.String()
+			m.observeSeriesSamples(b.samples, lstr)
+			m.observeLabelSet(rawLabelSig, lstr)
 		}
-		data, minT, maxT, err := encodeCompactSeries(samples)
-		if err != nil {
-			panic(parseError{msg: err.Error()})
-		}
-		if len(samples) > 0 {
-			if !b.res.hasBounds {
-				b.res.MinT, b.res.MaxT, b.res.hasBounds = minT, maxT, true
-			} else {
-				if minT < b.res.MinT {
-					b.res.MinT = minT
-				}
-				if maxT > b.res.MaxT {
-					b.res.MaxT = maxT
+		samples := normalizeSamples(b.samples)
+		if m := b.opts.measure; m != nil && len(samples) > 1 {
+			name := metricName
+			if name == "" {
+				name = b.opts.expectedMetric
+			}
+			if name != "" {
+				fam := metricFamily(name)
+				for i := 1; i < len(samples); i++ {
+					m.addGap(fam, samples[i].T-samples[i-1].T)
 				}
 			}
 		}
-		b.res.Series = append(b.res.Series, compactSeries{
-			lset: entry, data: data, numSamples: len(samples), minT: minT, maxT: maxT,
-		})
+		pieces, err := encodeCompactSeriesPieces(samples)
+		if err != nil {
+			panic(parseError{msg: err.Error()})
+		}
+		labelKey := ""
+		if b.opts.cache == nil {
+			labelKey = lset.String()
+		}
+		appendPiece := func(p encodedPiece) {
+			var entry *labelSet
+			if b.opts.cache != nil {
+				entry = b.opts.cache.internLabels(lset)
+				b.entries = append(b.entries, entry)
+			} else {
+				entry = &labelSet{lset: lset, key: labelKey, size: labelSetSize(lset, labelKey)}
+			}
+			b.res.Series = append(b.res.Series, compactSeries{
+				lset: entry, data: p.data, numSamples: p.numSamples, minT: p.minT, maxT: p.maxT,
+			})
+			if p.numSamples > 0 {
+				if !b.res.hasBounds {
+					b.res.MinT, b.res.MaxT, b.res.hasBounds = p.minT, p.maxT, true
+				} else {
+					if p.minT < b.res.MinT {
+						b.res.MinT = p.minT
+					}
+					if p.maxT > b.res.MaxT {
+						b.res.MaxT = p.maxT
+					}
+				}
+			}
+		}
+		if len(pieces) == 0 {
+			appendPiece(encodedPiece{})
+		} else {
+			for _, p := range pieces {
+				appendPiece(p)
+			}
+		}
 	}
 	if b.opts.wantLabels && !b.opts.wantSamples && b.opts.onLabelSet != nil {
 		b.opts.onLabelSet(labels.New(b.pairs...))

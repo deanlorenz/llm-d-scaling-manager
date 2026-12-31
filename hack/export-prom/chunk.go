@@ -57,28 +57,52 @@ func labelSetSize(lset labels.Labels, key string) int64 {
 	return n
 }
 
-// encodeCompactSeries packs one series' samples (already normalized: sorted
-// and duplicate timestamps resolved later-wins) into an XOR chunk. The
-// returned bytes are a right-sized copy.
-func encodeCompactSeries(samples []sample) (data []byte, minT, maxT int64, err error) {
+// maxSamplesPerXORChunk is the most samples one Prometheus XOR chunk holds
+// (chunkenc's iterator counts samples in a uint16).
+const maxSamplesPerXORChunk = math.MaxUint16
+
+type encodedPiece struct {
+	data       []byte
+	minT       int64
+	maxT       int64
+	numSamples int
+}
+
+// encodeCompactSeriesPieces packs one series' samples (already normalized:
+// sorted and duplicate timestamps resolved later-wins) into one or more XOR
+// chunks, splitting a series with more than 65535 samples in one file across
+// several chunks instead of refusing valid data. Each data slice is a
+// right-sized copy.
+func encodeCompactSeriesPieces(samples []sample) ([]encodedPiece, error) {
 	if len(samples) == 0 {
-		return nil, 0, 0, nil
+		return nil, nil
 	}
-	if len(samples) > math.MaxUint16 {
-		return nil, 0, 0, fmt.Errorf("series has %d samples in one chunk, more than a 16-bit chunk count", len(samples))
+	var out []encodedPiece
+	for start := 0; start < len(samples); start += maxSamplesPerXORChunk {
+		end := start + maxSamplesPerXORChunk
+		if end > len(samples) {
+			end = len(samples)
+		}
+		part := samples[start:end]
+		ch := chunkenc.NewXORChunk()
+		app, err := ch.Appender()
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range part {
+			app.Append(s.T, s.V)
+		}
+		ch.Compact()
+		b := ch.Bytes()
+		data := append([]byte(nil), b...)
+		out = append(out, encodedPiece{
+			data:       data,
+			minT:       part[0].T,
+			maxT:       part[len(part)-1].T,
+			numSamples: len(part),
+		})
 	}
-	ch := chunkenc.NewXORChunk()
-	app, err := ch.Appender()
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	for _, s := range samples {
-		app.Append(s.T, s.V)
-	}
-	ch.Compact()
-	b := ch.Bytes()
-	data = append([]byte(nil), b...)
-	return data, samples[0].T, samples[len(samples)-1].T, nil
+	return out, nil
 }
 
 // decodeChunk streams and decodes one chunk member, validating it lazily

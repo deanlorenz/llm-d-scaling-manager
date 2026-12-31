@@ -31,63 +31,49 @@ func metricFamily(name string) string {
 }
 
 // computeLookback reproduces the converter's lookback rule
-// (promjson-to-openmetrics.py:118-137) from the first chunk of each metric
-// group only: 4 x round(median scrape interval of the slowest family).
-func computeLookback(src exportSource, idx *exportIndex) (lookbackResult, error) {
-	familyGaps := map[string]map[int64]int64{}
-	keys := make([]string, 0, len(idx.groups))
-	for k := range idx.groups {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		g := idx.groups[k]
-		if g.name == "" {
-			continue // all-empty group
-		}
-		fam := metricFamily(g.name)
-		for _, ref := range g.chunks {
-			rc, err := src.Open(ref.raw)
-			if err != nil {
-				return lookbackResult{}, err
-			}
-			parsed, err := parseMemberStream(rc, streamOptions{wantGaps: true})
-			rc.Close()
-			if err != nil {
-				return lookbackResult{}, fmt.Errorf("%s: %w", ref.raw, err)
-			}
-			if !parsed.HasSamples {
-				continue // empty-result chunk: try the next chunk of this group
-			}
-			fg := familyGaps[fam]
-			if fg == nil {
-				fg = map[int64]int64{}
-				familyGaps[fam] = fg
-			}
-			for gap, n := range parsed.Gaps {
-				fg[gap] += n
-			}
-			break // one (non-empty) chunk per metric group
-		}
-	}
-
-	type famInterval struct {
-		name   string
-		median float64
-	}
-	var intervals []famInterval
-	for fam, gaps := range familyGaps {
-		med, total, ok := medianSeconds(gaps)
-		if !ok || total == 0 {
-			continue
-		}
-		intervals = append(intervals, famInterval{name: fam, median: med})
-	}
-	if len(intervals) == 0 {
+// (promjson-to-openmetrics.py:118-137) from the pooled gap histogram measured
+// over ALL files during the startup index pass: 4 x round(median scrape
+// interval of the slowest family).
+func computeLookback(_ exportSource, idx *exportIndex) (lookbackResult, error) {
+	fam, ok := fastestSlowest(idx.familyIntervals)
+	if !ok {
 		return lookbackResult{Delta: 5 * time.Minute}, nil
 	}
-	fastest, slowest := intervals[0], intervals[0]
-	for _, it := range intervals[1:] {
+	// Python round() is round-half-to-even (converter :137).
+	secs := int64(math.RoundToEven(fam.slowest.median))
+	if secs < 1 {
+		secs = 1
+	}
+	return lookbackResult{
+		Delta:           time.Duration(4*secs) * time.Second,
+		HasIntervals:    true,
+		FastestName:     fam.fastest.name,
+		SlowestName:     fam.slowest.name,
+		FastestInterval: fam.fastest.median,
+		SlowestInterval: fam.slowest.median,
+	}, nil
+}
+
+type famInterval struct {
+	name   string
+	median float64
+}
+
+type fastestSlowestResult struct {
+	fastest famInterval
+	slowest famInterval
+}
+
+func fastestSlowest(intervals map[string]float64) (fastestSlowestResult, bool) {
+	var list []famInterval
+	for name, med := range intervals {
+		list = append(list, famInterval{name: name, median: med})
+	}
+	if len(list) == 0 {
+		return fastestSlowestResult{}, false
+	}
+	fastest, slowest := list[0], list[0]
+	for _, it := range list[1:] {
 		if it.median < fastest.median || (it.median == fastest.median && it.name < fastest.name) {
 			fastest = it
 		}
@@ -95,19 +81,21 @@ func computeLookback(src exportSource, idx *exportIndex) (lookbackResult, error)
 			slowest = it
 		}
 	}
-	// Python round() is round-half-to-even (converter :137).
-	secs := int64(math.RoundToEven(slowest.median))
-	if secs < 1 {
-		secs = 1
+	return fastestSlowestResult{fastest: fastest, slowest: slowest}, true
+}
+
+// warnLookback prints a warning (never refuses) when the lookback in use is
+// below 2x the slowest measured family interval.
+func warnLookback(w io.Writer, idx *exportIndex, lookback time.Duration) {
+	fam, ok := fastestSlowest(idx.familyIntervals)
+	if !ok {
+		return
 	}
-	return lookbackResult{
-		Delta:           time.Duration(4*secs) * time.Second,
-		HasIntervals:    true,
-		FastestName:     fastest.name,
-		SlowestName:     slowest.name,
-		FastestInterval: fastest.median,
-		SlowestInterval: slowest.median,
-	}, nil
+	if lookback.Seconds() < 2*fam.slowest.median {
+		fmt.Fprintf(w, "export-prom: warning: lookback %s is below 2x the slowest measured family interval %ss (%s); "+
+			"series may disappear between samples\n",
+			lookback, formatG(fam.slowest.median), fam.slowest.name)
+	}
 }
 
 // medianSeconds returns the median of a gap histogram in seconds, using the
@@ -162,7 +150,7 @@ func medianSeconds(gaps map[int64]int64) (float64, int64, bool) {
 func printLookback(w io.Writer, res lookbackResult) {
 	secs := int64(res.Delta / time.Second)
 	if !res.HasIntervals {
-		fmt.Fprintf(w, "export-prom: no scrape intervals found in the first chunks; using default lookback %ds\n", secs)
+		fmt.Fprintf(w, "export-prom: no scrape intervals found in the measured files; using default lookback %ds\n", secs)
 		return
 	}
 	fmt.Fprintf(w, "export-prom: scrape interval about %s at the fastest (%s), %s at the slowest (%s); serve with lookback %ds\n",

@@ -254,6 +254,9 @@ func (q *exportQuerier) seriesLabelsInRange(matchers []*labels.Matcher) ([]label
 				return nil, err
 			}
 			for si := range ch.series {
+				if ch.series[si].numSamples == 0 {
+					continue // consistent with Select: zero-sample series are dropped
+				}
 				ls := ch.series[si].lset
 				if !matchesAll(ls.lset, matchers) {
 					continue

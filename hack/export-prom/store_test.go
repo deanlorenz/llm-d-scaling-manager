@@ -297,10 +297,12 @@ func TestContentChecksRefusedAtIndex(t *testing.T) {
 	}
 }
 
-func TestLookbackFirstChunkOnly(t *testing.T) {
+func TestLookbackPooledAllFiles(t *testing.T) {
 	startSec := synthT0Ms / 1000
 	dir := t.TempDir()
-	// slow_a: 60 s gaps in the first chunk; 5 s gaps in the second (ignored).
+	// slow_a: three 60 s gaps in the first chunk and 99 5 s gaps plus one
+	// boundary gap in the second; pooled over all files like the converter,
+	// the median is 5 s (the first-chunk-only approximation gave 60 s).
 	var firstChunk, secondChunk []synthSample
 	for i := 0; i < 4; i++ {
 		firstChunk = append(firstChunk, synthSample{T: synthT0Ms + int64(i*60)*1000, V: 1})
@@ -331,14 +333,14 @@ func TestLookbackFirstChunkOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.SlowestName != "slow_a" || res.SlowestInterval != 60 {
-		t.Errorf("slowest = %s at %v s, want slow_a at 60 s (first chunk only)", res.SlowestName, res.SlowestInterval)
+	if res.SlowestName != "slow_a" || res.SlowestInterval != 5 {
+		t.Errorf("slowest = %s at %v s, want slow_a at 5 s (pooled all files)", res.SlowestName, res.SlowestInterval)
 	}
 	if res.FastestName != "fast_b" || res.FastestInterval != 5 {
 		t.Errorf("fastest = %s at %v s, want fast_b at 5 s", res.FastestName, res.FastestInterval)
 	}
-	if res.Delta != 240*time.Second {
-		t.Errorf("delta = %s, want 240s", res.Delta)
+	if res.Delta != 20*time.Second {
+		t.Errorf("delta = %s, want 20s", res.Delta)
 	}
 }
 
