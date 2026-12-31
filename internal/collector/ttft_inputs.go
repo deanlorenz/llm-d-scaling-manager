@@ -63,6 +63,15 @@ func (c *ReplicaMetricsCollector) extractTTFTInputs(ctx context.Context, modelID
 	for _, f := range ttftInputFigures {
 		c.extractNonNegative(ctx, modelID, namespace, results[f.query], podData, f.field)
 	}
+	// A failed capacity least is a broken process, not a missing series: the
+	// prefill observation reads the two apart (domain.ReplicaMetrics.
+	// CapacityQueueMinFailed). A query the cycle did not issue has no result
+	// and is neither.
+	if r := results[registration.QueryCapacityQueueMin]; r != nil && r.HasError() {
+		for _, d := range podData {
+			d.capacityQueueMinFailed = true
+		}
+	}
 	c.extractCacheTiers(ctx, modelID, namespace, results, podData)
 	c.extractKVTierSizes(ctx, namespace, results, podData)
 	c.extractKVTransfers(ctx, modelID, namespace, results, podData)

@@ -11,10 +11,10 @@ import (
 	"github.com/llm-d-incubation/llm-d-scaling-manager/internal/domain"
 )
 
-// What counts as a queue on a pod of several data-parallel ranks with
-// Cycle.QueueByCapacity (queuedForCapacity): the capacity part's least over
-// the minute, each rank's least summed (domain.ReplicaMetrics.
-// CapacityQueueMin), not its peak.
+// What counts as a queue with Cycle.QueueByCapacity, on a pod of one rank
+// or many (keyState.queued): the least over the minute of the pod's summed
+// capacity wait (domain.ReplicaMetrics.CapacityQueueMin) where it is read,
+// not its peak.
 
 // briefWait marks rm as a minute in which one rank held one request waiting
 // for capacity for one sample: the capacity peak is 1, and the capacity
@@ -26,12 +26,12 @@ func briefWait(rm domain.ReplicaMetrics, minKnown bool) domain.ReplicaMetrics {
 	return rm
 }
 
-// A pod of eight ranks whose capacity waits never lasted a whole minute on
-// any rank is not queued: five such minutes at 20k tok/s give no peak under
-// a queue, and V_P is refused for want of one. A single-rank pod, a pod whose
-// capacity least was not read (a recording from before the series) and the
-// whole count (QueueByCapacity off) keep the peak: five queued minutes, V_P
-// the 20k peak, a lower bound.
+// A pod whose capacity waits never lasted the whole minute is not queued, of
+// eight ranks or of one: five such minutes at 20k tok/s give no peak under a
+// queue, and V_P is refused for want of one. A pod whose capacity least was
+// never read (a recording from before the series) and the whole count
+// (QueueByCapacity off) keep the peak: five queued minutes, V_P the 20k
+// peak, a lower bound.
 func TestCapacity_ABriefWaitOnOneRankIsNoQueue(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -42,7 +42,8 @@ func TestCapacity_ABriefWaitOnOneRankIsNoQueue(t *testing.T) {
 	}{
 		{"eight ranks, least read", 8, true, true, false},
 		{"eight ranks, least not read", 8, false, true, true},
-		{"one rank, least read", 1, true, true, true},
+		{"one rank, least read", 1, true, true, false},
+		{"one rank, least not read", 1, false, true, true},
 		{"eight ranks, whole count", 8, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -148,7 +149,7 @@ func TestServiceLine_FillsADataParallelPodWithOnlyBriefWaits(t *testing.T) {
 		minKnown bool
 		least    float64
 	}{
-		{"a rank waited all minute", true, 1},
+		{"some rank waited at every sample", true, 1},
 		{"least not read", false, 0},
 	} {
 		est := run(NewObserver(), withQueueByCapacity(lineWithTail(ranks, tail(tc.minKnown, tc.least)...))...)

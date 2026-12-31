@@ -177,16 +177,19 @@ func TestQueueMinQuery(t *testing.T) {
 // capacity at every sample: not the peak capacity_queue_length reads.
 func TestCapacityQueueMinQuery(t *testing.T) {
 	v := builtQueries(t, inferenceengine.EngineVLLM, QueryCapacityQueueMin)[QueryCapacityQueueMin]
-	for _, want := range []string{
-		"sum by (model_name, instance, pod) (max by (model_name, instance, pod, engine) (min_over_time(",
-		`vllm:num_requests_waiting_by_reason{namespace="ns",reason="capacity"}[1m]`,
-	} {
-		if !strings.Contains(v, want) {
-			t.Errorf("CapacityQueueMin lacks %q: %s", want, v)
-		}
+	// The least of the pod's sum over the minute, at the step: the sum is
+	// taken at each sample first, so a wait that moved between ranks still
+	// counts.
+	want := "min_over_time((sum by (model_name, instance, pod) (max by (model_name, instance, pod, engine) (" +
+		`vllm:num_requests_waiting_by_reason{namespace="ns",reason="capacity"})))[1m:` + CapacityQueueMinStep + "])"
+	if v != want {
+		t.Errorf("CapacityQueueMin = %s, want %s", v, want)
 	}
 	if strings.Contains(v, "max_over_time") {
-		t.Errorf("CapacityQueueMin must read each rank at its least, not its peak: %s", v)
+		t.Errorf("CapacityQueueMin must read the pod at its least, not its peak: %s", v)
+	}
+	if CapacityQueueMinStep != "5s" {
+		t.Errorf("CapacityQueueMinStep = %s: it must stay at or below the engines' scrape interval", CapacityQueueMinStep)
 	}
 }
 
