@@ -137,6 +137,14 @@ func runPack(args []string) int {
 		fmt.Fprintf(os.Stderr, "export-prom pack: no export files found in %s (no METRIC.CHUNKSTART.json files; a directory input is not searched recursively)\n", inPath)
 		return 1
 	}
+	for _, sf := range stats.skippedList {
+		fmt.Fprintf(os.Stderr, "export-prom pack: skipped %s (%d bytes): %s\n", sf.Name, sf.Size, sf.Reason)
+	}
+	if err := packVerify(outPath, stats); err != nil {
+		_ = os.Remove(outPath)
+		fmt.Fprintf(os.Stderr, "export-prom pack: %v\n", err)
+		return 1
+	}
 	outInfo, err := os.Stat(outPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "export-prom pack: %v\n", err)
@@ -207,13 +215,36 @@ func resolvePackConfig(method, level string, workers int) (packConfig, error) {
 	}
 }
 
+type skippedFile struct {
+	Name   string
+	Size   int64
+	Reason string
+}
+
+type keptFile struct {
+	base       string
+	size       int64
+	metric     bool
+	metricName string
+	minT       int64
+	maxT       int64
+	samples    int64
+	series     int
+	hasSamples bool
+}
+
 type packStats struct {
 	members     int
 	metricFiles int
 	kitFiles    int
 	skipped     int
 	inputBytes  int64
+	keptFiles   []keptFile
+	skippedList []skippedFile
 }
+
+// packVerify is the post-write verification seam (overridden in tests).
+var packVerify = verifyPackOutput
 
 type packJob struct {
 	seq  int
@@ -348,10 +379,44 @@ type feedStats struct {
 	err error
 }
 
-// feedPack reads the input sequentially, keeping only the kit's files, and
-// sends each kept member to the compressors. It closes jobs when done.
+// feedPack reads the input sequentially, keeping only the kit's files, names
+// every skipped file, refuses to drop a skipped .json or chunk-like file, and
+// measures each kept metric file with the export parser for post-write
+// verification. It closes jobs when done.
 func feedPack(inPath string, isDir bool, jobs chan<- packJob, stop <-chan struct{}) (st feedStats) {
 	seq := 0
+	addSkipped := func(name string, size int64, appleDouble bool) error {
+		reason := "not an export file"
+		if appleDouble {
+			reason = "macOS AppleDouble file"
+		}
+		st.skippedList = append(st.skippedList, skippedFile{Name: name, Size: size, Reason: reason})
+		st.skipped++
+		if !appleDouble {
+			base := path.Base(name)
+			if strings.HasSuffix(strings.ToLower(base), ".json") || chunkLikeRe.MatchString(base) {
+				return fmt.Errorf("%s: skipped file %s ends in .json or looks like a metric chunk; refusing to drop it", inPath, name)
+			}
+		}
+		return nil
+	}
+	measureKept := func(base string, data []byte) error {
+		kf := keptFile{base: base, size: int64(len(data)), metric: packMetricRe.MatchString(base)}
+		if kf.metric {
+			res, err := parseMemberStream(bytes.NewReader(data),
+				streamOptions{wantLabels: true, wantExtent: true, fileName: base})
+			if err != nil {
+				return fmt.Errorf("%s: %s: %w", inPath, base, err)
+			}
+			kf.metricName = res.Metric
+			kf.series = res.SeriesCount
+			kf.samples = res.SampleCount
+			kf.minT, kf.maxT = res.MinT, res.MaxT
+			kf.hasSamples = res.HasSamples
+		}
+		st.keptFiles = append(st.keptFiles, kf)
+		return nil
+	}
 	send := func(base string, data []byte, isMetric bool) bool {
 		select {
 		case jobs <- packJob{seq: seq, name: base, data: data}:
@@ -379,11 +444,23 @@ func feedPack(inPath string, isDir bool, jobs chan<- packJob, stop <-chan struct
 			}
 			base := e.Name()
 			if !packKeep(base) {
-				st.skipped++
+				info, err := e.Info()
+				if err != nil {
+					st.err = err
+					return st
+				}
+				if err := addSkipped(base, info.Size(), strings.HasPrefix(base, "._")); err != nil {
+					st.err = err
+					return st
+				}
 				continue
 			}
 			data, err := os.ReadFile(filepath.Join(inPath, base))
 			if err != nil {
+				st.err = err
+				return st
+			}
+			if err := measureKept(base, data); err != nil {
 				st.err = err
 				return st
 			}
@@ -423,12 +500,22 @@ func feedPack(inPath string, isDir bool, jobs chan<- packJob, stop <-chan struct
 			st.err = fmt.Errorf("%s: %w", inPath, err)
 			return st
 		}
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != 0 {
+			if err := addSkipped(hdr.Name, hdr.Size, strings.HasPrefix(path.Base(hdr.Name), "._")); err != nil {
+				st.err = err
+				return st
+			}
 			continue
 		}
 		base := path.Base(hdr.Name)
 		if !packKeep(base) {
-			st.skipped++
+			if err := addSkipped(hdr.Name, hdr.Size, strings.HasPrefix(base, "._")); err != nil {
+				st.err = err
+				return st
+			}
 			continue
 		}
 		if seen[base] {
@@ -441,11 +528,91 @@ func feedPack(inPath string, isDir bool, jobs chan<- packJob, stop <-chan struct
 			st.err = fmt.Errorf("%s: reading %s: %w", inPath, base, err)
 			return st
 		}
+		if err := measureKept(base, data); err != nil {
+			st.err = err
+			return st
+		}
 		if !send(base, data, packMetricRe.MatchString(base)) {
 			return st
 		}
 	}
 	return st
+}
+
+// verifyPackOutput re-opens the written zip, runs the same startup index pass
+// over it, and compares file count, sizes and measured extents and counts with
+// the source measurements recorded while packing.
+func verifyPackOutput(outPath string, stats packStats) error {
+	src, err := openSource(outPath)
+	if err != nil {
+		return fmt.Errorf("verifying packed zip: %w", err)
+	}
+	defer src.Close()
+	members, err := src.List()
+	if err != nil {
+		return fmt.Errorf("verifying packed zip: %w", err)
+	}
+	if len(members) != len(stats.keptFiles) {
+		return fmt.Errorf("verifying packed zip: %d files in zip, %d kept from source", len(members), len(stats.keptFiles))
+	}
+	zipSizes := map[string]int64{}
+	for _, m := range members {
+		base := path.Base(m.Name)
+		if _, dup := zipSizes[base]; dup {
+			return fmt.Errorf("verifying packed zip: duplicate member %s", base)
+		}
+		zipSizes[base] = m.Size
+	}
+	idx, err := buildIndexWithDecodes(src, outPath, true, 1, nil)
+	if err != nil {
+		return fmt.Errorf("verifying packed zip: %w", err)
+	}
+	type refInfo struct {
+		ref chunkRef
+	}
+	refs := map[string]refInfo{}
+	for _, g := range idx.groups {
+		for _, ref := range g.chunks {
+			refs[ref.logical] = refInfo{ref: ref}
+		}
+	}
+	metricKept := 0
+	for _, kf := range stats.keptFiles {
+		size, ok := zipSizes[kf.base]
+		if !ok {
+			return fmt.Errorf("verifying packed zip: source file %s missing from zip", kf.base)
+		}
+		delete(zipSizes, kf.base)
+		if size != kf.size {
+			return fmt.Errorf("verifying packed zip: %s size %d, source %d", kf.base, size, kf.size)
+		}
+		if !kf.metric {
+			continue
+		}
+		metricKept++
+		info, ok := refs[kf.base]
+		if !ok {
+			return fmt.Errorf("verifying packed zip: metric file %s not indexed in zip", kf.base)
+		}
+		ref := info.ref
+		if ref.size != kf.size {
+			return fmt.Errorf("verifying packed zip: %s indexed size %d, source %d", kf.base, ref.size, kf.size)
+		}
+		if ref.samples != kf.samples || ref.series != kf.series || ref.minT != kf.minT || ref.maxT != kf.maxT || (ref.samples > 0) != kf.hasSamples {
+			return fmt.Errorf("verifying packed zip: %s measured extent/counts differ from source "+
+				"(zip: %d samples, %d series, %d..%d; source: %d samples, %d series, %d..%d)",
+				kf.base, ref.samples, ref.series, ref.minT, ref.maxT, kf.samples, kf.series, kf.minT, kf.maxT)
+		}
+	}
+	if len(zipSizes) != 0 {
+		for name := range zipSizes {
+			return fmt.Errorf("verifying packed zip: zip has extra file %s", name)
+		}
+	}
+	if idx.totalFiles != metricKept {
+		return fmt.Errorf("verifying packed zip: index saw %d metric files, source kept %d", idx.totalFiles, metricKept)
+	}
+	return nil
 }
 
 func compressJob(cfg packConfig, enc *zstd.Encoder, job packJob) packResult {

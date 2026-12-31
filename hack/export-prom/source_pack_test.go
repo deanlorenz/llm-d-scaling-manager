@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -327,8 +328,6 @@ func packFixture(t testing.TB) (string, map[string][]byte) {
 	}
 	skipped := map[string]string{
 		"epp-config.sim.yaml":               "sim\n",
-		"notes.json":                        "{}",
-		"m_gauge.notachunk.json":            "{}",
 		"._m_counter_total.1700000000.json": "junk",
 		"._policy.yaml":                     "junk",
 		"README.txt":                        "readme\n",
@@ -452,7 +451,7 @@ func TestPack(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
-		"epp-config.sim.yaml", "notes.json", "m_gauge.notachunk.json",
+		"epp-config.sim.yaml",
 		"._m_counter_total.1700000000.json", "._policy.yaml", "README.txt",
 	} {
 		if _, ok := expected[name]; ok {
@@ -490,7 +489,6 @@ func TestPack(t *testing.T) {
 		tgzFiles[k] = v
 	}
 	tgzFiles["epp-config.sim.yaml"] = []byte("sim\n")
-	tgzFiles["notes.json"] = []byte("{}")
 	tgz := filepath.Join(tmp, "in.tgz")
 	makeTarArchive(t, tgz, true, "planner-export/", tgzFiles)
 	tgzOut := filepath.Join(tmp, "from-tgz.zip")
@@ -590,6 +588,145 @@ func TestPackNothingKeptRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPackSkippedFilesNamedAndJSONRefused(t *testing.T) {
+	startSec := synthT0Ms / 1000
+	mkDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		writeExportFile(t, dir, "m_gauge", startSec, []synthSeries{{
+			Labels:  map[string]string{"pod": "p1"},
+			Samples: []synthSample{{T: synthT0Ms, V: 1}},
+		}})
+		return dir
+	}
+	t.Run("skipped files are named", func(t *testing.T) {
+		dir := mkDir(t)
+		writeRawMember(t, dir, "README.txt", []byte("hello"))
+		writeRawMember(t, dir, "epp-config.sim.yaml", []byte("sim\n"))
+		writeRawMember(t, dir, "._m_gauge.1700000000.json", []byte("junk"))
+		out := filepath.Join(t.TempDir(), "out.zip")
+		rc, stderr := runPackCaptureStderr(t, []string{"--in", dir, "--out", out, "--workers", "1"})
+		if rc != 0 {
+			t.Fatalf("pack exit %d, stderr %s", rc, stderr)
+		}
+		for _, want := range []string{
+			"skipped README.txt (5 bytes): not an export file",
+			"skipped epp-config.sim.yaml (4 bytes): not an export file",
+			"skipped ._m_gauge.1700000000.json (4 bytes): macOS AppleDouble file",
+		} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("pack stderr missing %q:\n%s", want, stderr)
+			}
+		}
+	})
+	for _, name := range []string{"notes.json", "m.gauge.1700000000.json", "m_gauge.1700000900.JSON", "m_gauge.1700000900.json.gz"} {
+		t.Run("refuses "+name, func(t *testing.T) {
+			dir := mkDir(t)
+			writeRawMember(t, dir, name, []byte("{}"))
+			out := filepath.Join(t.TempDir(), "out.zip")
+			rc, stderr := runPackCaptureStderr(t, []string{"--in", dir, "--out", out, "--workers", "1"})
+			if rc == 0 {
+				t.Fatalf("pack succeeded while skipping %s", name)
+			}
+			if _, err := os.Stat(out); !os.IsNotExist(err) {
+				t.Errorf("pack left output zip %s behind (stat err %v)", out, err)
+			}
+			if !strings.Contains(stderr, name) || !strings.Contains(stderr, "refusing to drop") {
+				t.Errorf("pack stderr = %q, want %s named and refused", stderr, name)
+			}
+		})
+	}
+}
+
+func TestPackVerificationFailureRemovesZip(t *testing.T) {
+	startSec := synthT0Ms / 1000
+	dir := t.TempDir()
+	writeExportFile(t, dir, "m_gauge", startSec, []synthSeries{{
+		Labels:  map[string]string{"pod": "p1"},
+		Samples: []synthSample{{T: synthT0Ms, V: 1}},
+	}})
+	out := filepath.Join(t.TempDir(), "out.zip")
+	orig := packVerify
+	packVerify = func(string, packStats) error { return errors.New("simulated verification mismatch") }
+	defer func() { packVerify = orig }()
+	rc, stderr := runPackCaptureStderr(t, []string{"--in", dir, "--out", out, "--workers", "1"})
+	if rc == 0 {
+		t.Fatalf("pack succeeded despite verification failure")
+	}
+	if !strings.Contains(stderr, "simulated verification mismatch") {
+		t.Errorf("stderr = %q, want verification error", stderr)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Errorf("pack left output zip %s behind after verification failure", out)
+	}
+}
+
+func TestPackVerificationDetectsMismatch(t *testing.T) {
+	dir, _ := packFixture(t)
+	out := filepath.Join(t.TempDir(), "out.zip")
+	if rc := runPack([]string{"--in", dir, "--out", out, "--workers", "1"}); rc != 0 {
+		t.Fatalf("pack exit %d", rc)
+	}
+	// Re-run verification with tampered source measurements.
+	stats, err := packMeasureSource(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPackOutput(out, stats); err != nil {
+		t.Fatalf("verifyPackOutput on matching stats: %v", err)
+	}
+	bad := stats
+	bad.keptFiles = append([]keptFile(nil), stats.keptFiles...)
+	for i := range bad.keptFiles {
+		if bad.keptFiles[i].metric && bad.keptFiles[i].hasSamples {
+			bad.keptFiles[i].maxT++
+			break
+		}
+	}
+	if err := verifyPackOutput(out, bad); err == nil || !strings.Contains(err.Error(), "differ from source") {
+		t.Errorf("verifyPackOutput with tampered extents = %v, want mismatch error", err)
+	}
+	bad2 := stats
+	bad2.keptFiles = append([]keptFile(nil), stats.keptFiles...)
+	bad2.keptFiles[0].size++
+	if err := verifyPackOutput(out, bad2); err == nil || !strings.Contains(err.Error(), "size") {
+		t.Errorf("verifyPackOutput with tampered size = %v, want size mismatch error", err)
+	}
+}
+
+// packMeasureSource runs the same source measurements feedPack performs,
+// for verification tests.
+func packMeasureSource(dir string) (packStats, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return packStats{}, err
+	}
+	var st packStats
+	for _, e := range entries {
+		if e.IsDir() || !packKeep(e.Name()) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return packStats{}, err
+		}
+		kf := keptFile{base: e.Name(), size: int64(len(data)), metric: packMetricRe.MatchString(e.Name())}
+		if kf.metric {
+			res, err := parseMemberStream(bytes.NewReader(data), streamOptions{wantLabels: true, wantExtent: true})
+			if err != nil {
+				return packStats{}, err
+			}
+			kf.metricName = res.Metric
+			kf.series = res.SeriesCount
+			kf.samples = res.SampleCount
+			kf.minT, kf.maxT = res.MinT, res.MaxT
+			kf.hasSamples = res.HasSamples
+		}
+		st.keptFiles = append(st.keptFiles, kf)
+	}
+	return st, nil
 }
 
 func TestPackConfigLevels(t *testing.T) {
