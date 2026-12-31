@@ -49,13 +49,17 @@ labels or series API calls.
   float64 values. The tool embeds the Prometheus engine at the version the guide's old
   path loads (`github.com/prometheus/prometheus v0.54.1`, the engine of Prometheus
   2.54.1) and reproduces the old path's lookback, deduplication and refusals.
-- Bounded reads with a measured index. At startup, one streaming index pass reads every
-  metric file once: it validates each file and records its measured sample timestamp
-  range, series count and sample count, keeping only those per-file numbers. Queries then
-  read only the chunks whose measured range overlaps what they need. The startup cost is
-  therefore time proportional to the export size, with bounded memory and concurrency;
-  `pack` is the only other full scan, and `--preflight` re-reads every file for label
-  sets when asked.
+- Bounded reads with a measured index and surfaced conflicts. At startup, one streaming
+  measuring pass reads every metric file once: it validates each file, drains every member
+  to EOF (trailing bytes and zip CRC included), records measured sample timestamp ranges,
+  series/sample counts and gap statistics, pools the gap histogram over all files for the
+  converter's lookback rule, and counts duplicates, conflicts, out-of-order samples, label
+  anomalies and malformed series, reporting totals and up to 5 examples per class. It
+  keeps only per-file numbers plus a bounded sliding window of compact chunks for
+  cross-chunk overlap detection. Queries then read only the chunks whose measured range
+  overlaps what they need. The startup cost is therefore time proportional to the export
+  size, with bounded memory and concurrency; `pack` verifies its output with the same
+  pass, and `--preflight` re-reads every file for label sets when asked.
 - Bounded memory that does not grow with the window length: chunked decoding, a
   byte-bounded cache of compact decoded chunks, a cap on concurrent decodes, and a Go
   runtime soft memory limit.
@@ -85,48 +89,76 @@ and serves the Prometheus HTTP query API over it.
 A directory or a `.zip` archive is listed cheaply and read member by member without
 extracting it.
 Members may sit at the archive root or under one top-level folder (`planner-export/`).
-`._*` files are skipped and non-JSON members ignored, as the converter does. `.tar`,
-`.tgz` and `.tar.gz` are refused with an explanation: they have no index and are not
-seekable, so reading one member means reading every byte before it; extract one or
-repack it as a `.zip` with `export-prom pack`. Zip members compressed with zstd
-(`klauspost/compress/zstd`, already in the Prometheus module graph) are supported as well
-as deflate.
+`._*` files and non-JSON members are ignored, as the converter does, and every ignored
+member is reported at startup with its name, size and reason. A member that looks like a
+metric chunk file case-insensitively or with an extra suffix (`.JSON`, `.json.gz`) is
+refused at startup instead of being silently ignored. `.tar`, `.tgz` and `.tar.gz` are
+refused with an explanation: they have no index and are not seekable, so reading one
+member means reading every byte before it; extract one or repack it as a `.zip` with
+`export-prom pack`. Zip members compressed with zstd (`klauspost/compress/zstd`, already
+in the Prometheus module graph) are supported as well as deflate.
 
-### Startup index pass
+### Startup measuring pass
 
 At startup, before listening, the tool lists the members and parses each `.json` basename
 as `METRIC.CHUNKSTART.json`. It applies the converter's checks from file names: every
 metric group must have the same set of chunk starts (a missing chunk refuses startup
-unless `--allow-missing-chunks`, which logs each gap), and a `.json` file whose name does
-not fit the pattern is refused with the converter's wording, because a chunk missing
-beside it could not be found.
+unless `--allow-missing-chunks`, which prints each missing chunk's uncovered measured time
+range), and a `.json` file whose name does not fit the pattern is refused with the
+converter's wording, because a chunk missing beside it could not be found.
 
 It then reads every metric file once, streaming through the same parser, at most
-`--max-decodes` files at a time. For each file it records the measured minimum and
-maximum sample timestamp over all series, the series count and the sample count; nothing
-else is retained, so memory stays bounded by the number of files rather than the export
-size. In the same pass it runs the converter's file-level content checks on every file —
-status `success`, resultType `matrix`, a `__name__` on every series, no native
-histograms, and agreement between a file's `__name__` and its metric group's name — and
-refuses startup naming the file on the first failure. File names replace `:` with `_`,
-so the metric name comes from the JSON. A progress line is printed to stderr and the
-startup log gives the total index time and file count. The cost is one full read of the
-export at startup, with time proportional to export size; in exchange chunk selection
-prunes only by measured sample ranges, and malformed files are refused at startup rather
-than at query time. `--preflight` prints the export summary and re-reads every file for
-distinct label sets.
+`--max-decodes` files at a time, draining every member to EOF requiring only whitespace
+so trailing bytes and zip member CRCs are checked. For each file it records the measured
+minimum and maximum sample timestamp over all series, the series count, the sample count,
+and per-series gap statistics. The gap histogram is pooled over all files, including gaps
+spanning chunk boundaries, exactly like the converter's lookback rule; per-family median
+intervals are printed and any chunk whose own median differs from the pooled one by more
+than 2× is reported. In the same pass it runs the converter's file-level content checks on
+every file — status `success`, resultType `matrix`, a `__name__` on every series, no
+native histograms, and agreement between a file's `__name__` and its metric group's name
+— and refuses startup naming the file on the first failure. Empty-valued labels are
+dropped like Prometheus, duplicate JSON label keys keep the last value like the
+converter, and invalid UTF-8 label strings are normalized with Python's
+`errors="replace"` semantics. File names replace `:` with `_`, so the metric name comes
+from the JSON. A progress line is printed to stderr and the startup log gives the total
+index time and file count; the startup banner lists the served endpoints and the measured
+counts (metrics, files, chunks, series, samples, coverage).
+
+Default policies stay the converter's (later sample wins for duplicate timestamps, within
+a file and across chunks) but nothing is silent. The pass counts and prints totals with up
+to 5 examples each for: within-file duplicate timestamps (identical values vs conflicting
+float64 bits), out-of-order samples, duplicate label sets within a file, cross-chunk
+overlapping samples (identical edge samples counted only; conflicting values reported with
+both files and values), duplicate JSON label keys, label collisions after dropping
+empty-valued labels, invalid UTF-8 label strings, malformed series (missing `values` or
+using `value`), sub-millisecond timestamps, metric groups with zero samples, and files
+whose samples start before their file-name start. Cross-chunk overlaps are detected with
+a sliding window of compact previous chunks per metric group, in measured minT order,
+dropping a predecessor once a new chunk starts after its maxT; a group whose file-name
+order was not measured minT order is re-checked in measured minT order.
+
+Only per-file numbers and the bounded overlap window are retained, so memory stays
+bounded. The cost is one full read and sample parse of the export at startup, with time
+proportional to export size; in exchange chunk selection prunes only by measured sample
+ranges, malformed files are refused at startup rather than at query time, and conflicts
+and anomalies are visible. `--preflight` prints the export summary and re-reads every file
+for distinct label sets.
 
 ### The export-backed store
 
 `Select` splits the matchers into the `__name__` matchers and the rest, picks the metric
 names from the index, and picks the chunks whose measured sample range
 `[min, max]` overlaps `[hints.Start - lookback, hints.End]`; a file with no samples is
-never selected. Only those chunks are decoded. Series whose label
-sets match the matchers are grouped by label set across chunks, in ascending chunk-start
-order. A chunk edge can repeat a sample (a range selector includes its end, and on
-Prometheus 2 its start too); the converter keeps the later occurrence, and the store
-reproduces that rule, both across chunks and within one file. Series are returned sorted
-by label set, as the Prometheus TSDB path returns them.
+never selected. Only those chunks are decoded. Series whose label sets match the matchers
+are grouped by label set across chunks, in ascending chunk-start order. A chunk edge can
+repeat a sample (a range selector includes its end, and on Prometheus 2 its start too);
+the converter keeps the later occurrence, and the store reproduces that rule, both across
+chunks and within one file (and the measuring pass reports it when values differ). Series
+are returned sorted by label set, as the Prometheus TSDB path returns them. A series with
+more than 65535 samples in one file (the XOR chunk's 16-bit counter) is split across
+several XOR chunks rather than refused; zero-sample series are dropped consistently from
+`Select` and the label queries.
 
 The engine runs with the Prometheus 2.54.1 server defaults: `MaxSamples` 50,000,000,
 `Timeout` 2m, `NoStepSubqueryIntervalFn` 1m, `EnableAtModifier` and
@@ -135,11 +167,11 @@ the old path that matters most: a plain selector may take the latest sample of a
 up to the lookback before an evaluation time, and the old server receives the converter's
 value as `--query.lookback-delta`. The tool takes `--lookback` when given; when it is
 omitted it computes the converter's rule (4 × the slowest metric family's median scrape
-interval, round-half-to-even) from the first chunk of each metric group only (one chunk
-per group is read for it) and prints it at startup. Gaps within the first chunk match the
-converter's; gaps spanning chunk boundaries are not in that multiset, which is unlikely
-to move a median over stationary scrape intervals. The check asserts the printed value
-equals the old server's flag before comparing answers.
+interval, round-half-to-even) from the pooled gap histogram measured over all files,
+including gaps spanning chunk boundaries, and prints it at startup with the per-family
+intervals. An explicit `--lookback` below 2× the slowest measured family interval prints a
+warning (it never refuses). The check asserts the printed value equals the old server's
+flag before comparing answers.
 
 ### Decoded chunks, cache and memory
 
@@ -164,19 +196,25 @@ a GC target, not a hard cap.
 A range query is evaluated in slices of at most `--slice` (default 1h) of evaluation time,
 aligned to the step grid. Every planner expression depends only on samples in
 `[t - max(range, lookback), t]`, and the engine trims each selector to its own window, so
-slicing changes no value. The slice results are merged by label set, samples concatenated
-in time order, and series sorted as the engine sorts a matrix. Memory for one query is
-therefore bounded by one slice's selected series plus the cache, not by the window
-length. `--slice 0` disables slicing.
+slicing changes no value, with one exception: an expression using `@ start()` or
+`@ end()` refers to the whole range's bounds, so such a query is not sliced. The slice
+results are merged by label set, samples concatenated in time order, and series sorted as
+the engine sorts a matrix. Memory for one query is therefore bounded by one slice's
+selected series plus the cache, not by the window length. `--slice 0` disables slicing.
 
-### Startup self-check
+### Startup self-check and warnings
 
-Before the listener accepts connections the tool runs three checks with the real engine
-and store, touching only a couple of chunks: an instant query of one counter sample
-returns that exact stored value (labels and float64 bits); `rate(...[5m])` over ten
-minutes returns finite values; and `histogram_quantile` over a `_bucket` metric succeeds
-when the export has one. A failure prints the reason and exits non-zero. There is no flag
-to bypass it: a failure means the export is broken or unsupported.
+Before the listener accepts connections the tool runs checks with the real engine and
+store: an instant query of one counter sample returns that exact stored value (labels and
+float64 bits); `rate(...[5m])` over ten minutes returns finite values;
+`histogram_quantile` over a `_bucket` metric succeeds when the export has one; and the
+stored-value check runs on every metric group, on the group's first and last chunk by
+measured extents (minT and maxT), verifying against the merged stored value when a
+later-wins conflict applies. A failure prints the reason and exits non-zero. There is no
+flag to bypass it: a failure means the export is broken or unsupported. The startup banner
+lists the served endpoints (`/api/v1/query`, `/api/v1/query_range`) and the measured
+counts. A query selector whose `__name__` matches no indexed metric adds a JSON `warnings`
+entry to that query's response.
 
 ### HTTP API and encoding
 
@@ -195,9 +233,13 @@ the server prints the metric names queries asked for that the export does not ha
 `.zip` holding only the files an export needs under `planner-export/`: the metric chunk
 files and the kit files `window.txt`, `window.export.txt`, `epp-config.yaml`,
 `restarts.txt` and `policy.yaml` (the guide's describe step packs a scaling policy as
-`policy.yaml`, and its load step reads it). `._*` and other files are skipped. Members are
-compressed in parallel with zstd (default) or deflate, and each carries its source
-CRC32.
+`policy.yaml`, and its load step reads it). `._*` and other files are skipped and every
+skipped file is named with its size and reason; a skipped file ending in `.json`
+(case-insensitive) or looking like a metric chunk is refused with a non-zero exit and no
+output zip left behind. Members are compressed in parallel with zstd (default) or deflate,
+and each carries its source CRC32. After writing, `pack` re-opens the zip and runs the same
+measuring/index pass over it, comparing file count, sizes and per-file measured extents
+and counts with the source measurements; a mismatch exits non-zero and removes the zip.
 
 ## Parity
 
@@ -217,16 +259,26 @@ versus unsliced evaluation byte for byte.
 
 - **Lookback and series ends.** No staleness markers are reconstructed; a series that
   ended lingers for up to the lookback, as on the old path.
-- **Auto-lookback** uses the first chunk of each metric group rather than the converter's
-  all-chunks, cross-file merge. This is a deliberate trade-off: it holds when scrape
-  intervals do not change within the window. When they may have changed (a restart with a
-  new scrape config, relabeling), pass `--lookback` explicitly. The check asserts
-  equality with the old server's flag.
-- **Content checks at startup and empty exports.** The startup index pass runs the
-  converter's file-level content checks on every file and refuses a malformed file at
-  startup, naming it, as the converter refuses it at load time. An export in which no
-  chunk has any sample is refused at startup, as the converter refuses it, with
-  `self-check: no metric in the export has any sample`: the index pass has already read
+- **Auto-lookback** is the converter's rule pooled over all files (including gaps
+  spanning chunk boundaries); the check asserts equality with the old server's flag. An
+  explicit `--lookback` below 2× the slowest measured family interval prints a warning.
+- **Conflicts and labels are surfaced, not silent.** Default policies stay the
+  converter's: later sample wins for duplicate timestamps (within a file and across
+  chunks), duplicate JSON label keys keep the last value, and label sets that differ only
+  by empty-valued labels collide after empty labels are dropped like Prometheus. The
+  measuring pass reports totals and up to 5 examples per class (duplicate timestamps
+  identical vs conflicting, out-of-order samples, duplicate label sets, cross-chunk
+  identical/conflicting overlaps, duplicate JSON keys, label collisions, invalid UTF-8
+  normalization, malformed series, sub-millisecond timestamps, zero-sample groups,
+  samples before a file-name start). A series with more than 65535 samples in one file is
+  split across several XOR chunks, not refused.
+- **Content checks at startup and empty exports.** The startup measuring pass runs the
+  converter's file-level content checks on every file, drains each member to EOF (trailing
+  bytes and zip CRC included), reports every ignored member with its size and reason,
+  refuses chunk-like names with case variants or extra suffixes, and refuses a malformed
+  file at startup, naming it, as the converter refuses it at load time. An export in which
+  no chunk has any sample is refused at startup, as the converter refuses it, with
+  `self-check: no metric in the export has any sample`: the measuring pass has already read
   every file once and the startup self-check then exits after finding no sample.
   `--preflight` reports whether any sample exists (`samples: none` when none does).
 - **Engine version is pinned.** Prometheus 3 engines differ at range-window boundaries
@@ -273,11 +325,15 @@ versus unsliced evaluation byte for byte.
 - **Lookback mismatch.** If the tool's lookback differs from the old server's, values
   between scrapes and phantom-series durations differ. `--lookback` can be given
   explicitly; the check asserts the auto value equals the old server's flag.
-- **Startup index cost.** The startup index pass reads every metric file once before the
-  listener opens, so startup time is proportional to export size. Only per-file numbers
+- **Startup measuring-pass cost.** The startup pass reads and parses every metric file
+  once before the listener opens, so startup time is proportional to export size (and
+  parsing every sample costs more than a header-only scan); it also builds compact chunks
+  for the bounded cross-chunk overlap window, and the self-check decodes the first and
+  last chunk of every metric group. Only per-file numbers plus the bounded overlap window
   are retained and scans are bounded by `--max-decodes`, so memory stays bounded. This
-  buys chunk pruning by measured sample extents (no inference from file names) and
-  startup refusal of malformed files naming the file.
+  buys chunk pruning by measured sample extents (no inference from file names), startup
+  refusal of malformed files naming the file, and visible conflict/duplicate reports.
+  `pack` also verifies its output with one extra index pass over the zip.
 - **Memory on large windows.** Defaults bound the decode path (compact chunks, streaming
   parse, singleflight, bounded concurrent decodes, runtime soft limit), but the soft
   limit is a GC target, not a hard cap; a window or cache setting too large for the
@@ -309,21 +365,32 @@ this checklist:
 
 - **Unit tests (synthetic data only).** Answer parity against `promql` test storage over
   the expression classes above; chunk-edge and within-file duplicate deduplication;
-  counter resets inside and across chunks; sliced versus unsliced encoding equality;
-  missing chunk refusal and `--allow-missing-chunks`; stray `.json` names; malformed files
-  refused at startup naming the file; uneven, overlapping and out-of-range chunk starts,
-  samples before a file-name start, and empty files; zip (deflate and zstd) parity with a
-  directory; archive refusals; `pack` kept
-  and skipped files and its level mapping; byte-bounded LRU accounting, eviction while
-  iterating, singleflight, bounded concurrent decodes, iterator clipping and cross-chunk
-  deduplication, streaming-parser boundaries and errors; lookback rule (median half-to-
-  even, slowest-family tie-break, first chunk only); self-check failures; HTTP shape,
-  parameter errors, query log, preflight and missing-metric report.
+  counter resets inside and across chunks; sliced versus unsliced encoding equality and
+  `@ start()`/`@ end()` not sliced; missing chunk refusal and `--allow-missing-chunks`
+  with uncovered time ranges; stray `.json` names; ignored members reported; chunk-like
+  case/extra-suffix names refused; trailing bytes, truncation and zip CRC refused at
+  startup naming the file; malformed files refused at startup naming the file; uneven,
+  overlapping and out-of-range chunk starts, samples before a file-name start, empty
+  files, series split across multiple XOR chunks, and zero-sample series; within-file
+  duplicate timestamps identical/conflicting, out-of-order samples, duplicate label sets,
+  cross-chunk identical/conflicting overlaps, duplicate JSON label keys, empty-valued
+  label collisions, invalid UTF-8 replacement, malformed series, sub-millisecond
+  timestamps and pooled gap/chunk-deviation reports; lookback warning below 2×;
+  zip (deflate and zstd) parity with a directory; archive refusals; `pack` kept and
+  skipped files named, skipped `.json`/chunk-like refusal, output re-index verification
+  and zip removal on mismatch, and its level mapping; byte-bounded LRU accounting,
+  eviction while iterating, singleflight, bounded concurrent decodes, iterator clipping
+  and cross-chunk deduplication, streaming-parser boundaries and errors; lookback rule
+  (median half-to-even, slowest-family tie-break, pooled all files incl. boundary gaps);
+  self-check every group's first/last chunk and later-wins conflicts; HTTP shape,
+  parameter errors, absent-metric warnings, query log, banner, preflight and
+  missing-metric report.
 - **Synthetic parity check (`hack/check-export-prom.sh`).** A synthetic export fixture
   under `hack/testdata/export-prom/` goes through both paths: the converter, `promtool`
   and a Prometheus 2.54.1 server versus `export-prom` on the directory and on a packed
   zip. The check asserts the tool's printed lookback equals the old server's flag, runs
   the planner's query shapes against both servers and compares parsed JSON (labels,
   timestamps, float64 bits, NaN = NaN), checks the packed zip answers identically,
-  compares an uneven-chunk-start fixture against the old path, and covers refusals. It
-  also builds, vets and tests the nested module.
+  compares an uneven-chunk-start fixture against the old path, and covers the new
+  refusals (trailing data, chunk-like names, skipped `.json` in pack). It also builds,
+  vets and tests the nested module.
