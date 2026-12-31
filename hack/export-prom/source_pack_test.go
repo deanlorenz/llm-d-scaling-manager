@@ -531,6 +531,67 @@ func TestPack(t *testing.T) {
 	}
 }
 
+// runPackCaptureStderr runs runPack with stderr captured.
+func runPackCaptureStderr(t *testing.T, args []string) (int, string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	rc := runPack(args)
+	os.Stderr = old
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return rc, string(out)
+}
+
+func TestPackNothingKeptRefused(t *testing.T) {
+	tmp := t.TempDir()
+	empty := filepath.Join(tmp, "empty")
+	if err := os.Mkdir(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The parent of a planner-export folder: directory input is not recursive.
+	parent := filepath.Join(tmp, "parent")
+	if err := os.MkdirAll(filepath.Join(parent, "planner-export"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "planner-export", "m_gauge.1700000000.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"empty directory", empty},
+		{"parent folder", parent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := filepath.Join(tmp, tc.name+".zip")
+			rc, stderr := runPackCaptureStderr(t, []string{"--in", tc.in, "--out", out, "--workers", "1"})
+			if rc == 0 {
+				t.Errorf("pack of %s exited 0, want non-zero", tc.in)
+			}
+			if _, err := os.Stat(out); !os.IsNotExist(err) {
+				t.Errorf("pack of %s left output %s behind (stat err %v)", tc.in, out, err)
+			}
+			if !strings.Contains(stderr, tc.in) || !strings.Contains(stderr, "no export files found") {
+				t.Errorf("pack of %s stderr = %q, want input path and \"no export files found\"", tc.in, stderr)
+			}
+		})
+	}
+}
+
 func TestPackConfigLevels(t *testing.T) {
 	cfg, err := resolvePackConfig("zstd", "", 4)
 	if err != nil || cfg.method != zstd.ZipMethodWinZip || cfg.zstdLevel != zstd.SpeedBestCompression {

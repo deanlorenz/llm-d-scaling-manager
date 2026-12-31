@@ -160,8 +160,11 @@ one-time conversion) and writes only the export's files under `planner-export/` 
 zip: metric chunk files named `METRIC.CHUNKSTART.json` (including the guide's
 `<metric>-own` controller variants) plus `window.txt`, `window.export.txt`,
 `epp-config.yaml`, `restarts.txt` and `policy.yaml`; `._*` and all other files are
-skipped. An existing `--out` is refused unless `--force` is given. It prints the counts of
-packed and skipped files, input and output sizes, method/level and time.
+skipped. An existing `--out` is refused unless `--force` is given. `pack` also refuses an
+input in which no metric chunk file is kept (exit non-zero, naming the input, with no
+output zip left behind), for example its parent folder: a directory input is not searched
+recursively. It prints the counts of packed and skipped files, input and output sizes,
+method/level and time.
 
 - Default: `--method zstd`, best klauspost level (`SpeedBestCompression`). klauspost
   `v1.17.9` level names and their documented zstd equivalents: `fastest` (fastest mode),

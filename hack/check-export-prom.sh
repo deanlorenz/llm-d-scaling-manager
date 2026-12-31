@@ -352,6 +352,21 @@ elif ! grep -q "not seekable" "$TMP/bad.err" || ! grep -q "pack" "$TMP/bad.err";
   fail=1
 fi
 
+# pack refuses an input with no export files and leaves no output zip behind.
+empty_pack="$TMP/empty-pack-in"
+mkdir -p "$empty_pack"
+if "$TMP/export-prom" pack --in "$empty_pack" --out "$TMP/empty.zip" >/dev/null 2>"$TMP/bad.err"; then
+  echo "FAIL: export-prom pack wrote a zip for an input with no export files" >&2
+  fail=1
+elif ! grep -q "no export files found" "$TMP/bad.err" || ! grep -qF "$empty_pack" "$TMP/bad.err"; then
+  echo "FAIL: the empty pack refusal did not name the input and say no export files were found: $(cat "$TMP/bad.err")" >&2
+  fail=1
+fi
+if [ -e "$TMP/empty.zip" ]; then
+  echo "FAIL: export-prom pack left an output zip after refusing an input with no export files" >&2
+  fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi

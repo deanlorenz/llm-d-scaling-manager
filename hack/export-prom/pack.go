@@ -132,6 +132,11 @@ func runPack(args []string) int {
 		fmt.Fprintf(os.Stderr, "export-prom pack: closing %s: %v\n", outPath, closeErr)
 		return 1
 	}
+	if stats.metricFiles == 0 {
+		_ = os.Remove(outPath)
+		fmt.Fprintf(os.Stderr, "export-prom pack: no export files found in %s (no METRIC.CHUNKSTART.json files; a directory input is not searched recursively)\n", inPath)
+		return 1
+	}
 	outInfo, err := os.Stat(outPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "export-prom pack: %v\n", err)
