@@ -273,6 +273,12 @@ versus unsliced evaluation byte for byte.
   a whole-buffer parser on synthetic documents and error cases.
 - **The zip format is not stream-seekable.** `.tgz` archives are refused and must be
   extracted or repacked; the error says so.
+- **CI cost of the parity check.** `hack/check-export-prom.sh` runs inside
+  `lint-deploy-scripts` (kept there for now): each run adds a cold build of the nested
+  module (including the Prometheus dependency graph), its vet and tests, and three local
+  servers. The Prometheus release tarball is the same one the existing promtool checks
+  already download. It can later move to an optional target or a smaller CI test if the
+  job's cost becomes a problem.
 
 **Upgrading the pinned engine.** Changing the `github.com/prometheus/prometheus` pin needs
 this checklist:
