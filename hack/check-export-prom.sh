@@ -148,12 +148,27 @@ if [ "$fail" -eq 0 ]; then
     echo "FAIL: export-prom printed lookback [${got_lookback:-none}]s, the converter's is ${want_lookback:-none}s" >&2
     fail=1
   fi
+  if ! grep -q "^export-prom: endpoints: /api/v1/query, /api/v1/query_range$" "$TMP/export-prom-dir.log"; then
+    echo "FAIL: startup banner does not list the supported endpoints" >&2
+    fail=1
+  fi
+  if ! grep -qE "^export-prom: cross-chunk overlapping samples \(conflicting values\): [1-9]" "$TMP/export-prom-dir.log"; then
+    echo "FAIL: startup summary does not report the fixture's cross-chunk conflict count" >&2
+    fail=1
+  fi
+  if ! grep -q "^export-prom: ignored members (.*):$" "$TMP/export-prom-dir.log" || ! grep -q "README.txt" "$TMP/export-prom-dir.log"; then
+    echo "FAIL: startup summary does not report the ignored README.txt member" >&2
+    fail=1
+  fi
 fi
 
 # 5. Pack the fixture export and assert what the zip holds.
 ZIP="$TMP/planner-export.zip"
 if ! "$TMP/export-prom" pack --in "$FIX" --out "$ZIP" >"$TMP/pack.log" 2>&1; then
   echo "FAIL: export-prom pack failed: $(cat "$TMP/pack.log")" >&2
+  fail=1
+elif ! grep -q "skipped README.txt .*not an export file" "$TMP/pack.log"; then
+  echo "FAIL: pack did not name the skipped README.txt: $(cat "$TMP/pack.log")" >&2
   fail=1
 elif ! python3 -I - "$ZIP" "$FIX" <<'PY'
 import os, sys, zipfile
@@ -389,6 +404,53 @@ elif ! grep -q "stray.json is not named METRIC.CHUNKSTART.json" "$TMP/bad.err"; 
 fi
 if python3 "$CONVERT" -o "$TMP/bad.om" "$bad_stray"/*.json 2>"$TMP/badconv.err"; then
   echo "FAIL: the converter accepted a stray .json file" >&2
+  fail=1
+fi
+
+# Trailing bytes after the JSON object are refused at startup naming the file.
+bad_trailing="$TMP/bad-trailing"
+mkdir -p "$bad_trailing"
+cp "$FIX"/*.json "$bad_trailing/"
+printf '}}}garbage' >> "$bad_trailing/kube_pod_labels.1700000000.json"
+if "$TMP/export-prom" --dir "$bad_trailing" --preflight >/dev/null 2>"$TMP/bad.err"; then
+  echo "FAIL: export-prom accepted trailing bytes after the JSON object" >&2
+  fail=1
+elif ! grep -q "kube_pod_labels.1700000000.json" "$TMP/bad.err" || ! grep -q "trailing data" "$TMP/bad.err"; then
+  echo "FAIL: trailing-data refusal did not name the file and the error: $(cat "$TMP/bad.err")" >&2
+  fail=1
+fi
+if python3 "$CONVERT" -o "$TMP/bad.om" "$bad_trailing"/*.json 2>"$TMP/badconv.err"; then
+  echo "FAIL: the converter accepted trailing bytes after the JSON object" >&2
+  fail=1
+fi
+
+# A member that looks like a chunk file (case variant / extra suffix) is refused.
+bad_chunklike="$TMP/bad-chunklike"
+mkdir -p "$bad_chunklike"
+cp "$FIX"/*.json "$bad_chunklike/"
+cp "$FIX/kube_pod_labels.1700000120.json" "$bad_chunklike/kube_pod_labels.1700000120.JSON"
+if "$TMP/export-prom" --dir "$bad_chunklike" --preflight >/dev/null 2>"$TMP/bad.err"; then
+  echo "FAIL: export-prom accepted a .JSON chunk-like member" >&2
+  fail=1
+elif ! grep -q "kube_pod_labels.1700000120.JSON" "$TMP/bad.err" || ! grep -q "looks like a metric chunk file" "$TMP/bad.err"; then
+  echo "FAIL: chunk-like refusal did not name the member: $(cat "$TMP/bad.err")" >&2
+  fail=1
+fi
+
+# pack refuses an input with a skipped .json file and leaves no output zip.
+bad_pack="$TMP/bad-pack"
+mkdir -p "$bad_pack"
+cp "$FIX"/*.json "$bad_pack/"
+printf '{}\n' > "$bad_pack/notes.json"
+if "$TMP/export-prom" pack --in "$bad_pack" --out "$TMP/bad-pack.zip" >/dev/null 2>"$TMP/bad.err"; then
+  echo "FAIL: export-prom pack accepted a skipped .json file" >&2
+  fail=1
+elif ! grep -q "notes.json" "$TMP/bad.err" || ! grep -q "refusing to drop" "$TMP/bad.err"; then
+  echo "FAIL: pack skipped-.json refusal did not name the file: $(cat "$TMP/bad.err")" >&2
+  fail=1
+fi
+if [ -e "$TMP/bad-pack.zip" ]; then
+  echo "FAIL: export-prom pack left an output zip after refusing a skipped .json file" >&2
   fail=1
 fi
 
