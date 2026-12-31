@@ -185,11 +185,15 @@ func newMissingTracker() *missingTracker {
 	return &missingTracker{missing: map[string]bool{}}
 }
 
-func (m *missingTracker) observe(idx *exportIndex, query string) {
+// absentSelectorLabels returns a stable label for every __name__ selector in
+// query that matches no indexed metric.
+func absentSelectorLabels(idx *exportIndex, query string) []string {
 	expr, err := parser.ParseExpr(query)
 	if err != nil {
-		return
+		return nil
 	}
+	seen := map[string]bool{}
+	var out []string
 	for _, ms := range parser.ExtractSelectors(expr) {
 		var nameMatchers []*labels.Matcher
 		for _, mt := range ms {
@@ -223,21 +227,51 @@ func (m *missingTracker) observe(idx *exportIndex, query string) {
 				eqs = append(eqs, mt.Value)
 			}
 		}
-		m.mu.Lock()
+		var labelsOut []string
 		if len(eqs) > 0 {
-			for _, v := range eqs {
-				m.missing[v] = true
-			}
+			labelsOut = eqs
 		} else {
 			parts := make([]string, 0, len(nameMatchers))
 			for _, mt := range nameMatchers {
 				parts = append(parts, mt.String())
 			}
 			sort.Strings(parts)
-			m.missing[strings.Join(parts, ",")] = true
+			labelsOut = []string{strings.Join(parts, ",")}
 		}
+		for _, l := range labelsOut {
+			if !seen[l] {
+				seen[l] = true
+				out = append(out, l)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (m *missingTracker) observe(idx *exportIndex, query string) {
+	for _, name := range absentSelectorLabels(idx, query) {
+		m.mu.Lock()
+		m.missing[name] = true
 		m.mu.Unlock()
 	}
+}
+
+// withAbsentWarnings adds a warning annotation for every selector in query
+// whose __name__ matches no indexed metric.
+func withAbsentWarnings(warnings annotations.Annotations, idx *exportIndex, query string) annotations.Annotations {
+	names := absentSelectorLabels(idx, query)
+	if len(names) == 0 {
+		return warnings
+	}
+	if warnings == nil {
+		warnings = annotations.Annotations{}
+	}
+	for _, n := range names {
+		msg := fmt.Sprintf("export-prom: selector matches no indexed metric: %s", n)
+		warnings[msg] = errors.New(msg)
+	}
+	return warnings
 }
 
 func (m *missingTracker) report(w io.Writer) {
@@ -365,6 +399,7 @@ func (s *apiServer) handleQueryRange(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, returnAPIError(err))
 		return
 	}
+	warnings = withAbsentWarnings(warnings, s.qs.store.idx, query)
 	s.respondSuccess(w, mat, warnings, query)
 	if closeQuery != nil {
 		closeQuery()
@@ -407,6 +442,7 @@ func (s *apiServer) handleQuery(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, returnAPIError(err))
 		return
 	}
+	warnings = withAbsentWarnings(warnings, s.qs.store.idx, query)
 	s.respondSuccess(w, val, warnings, query)
 	if closeQuery != nil {
 		closeQuery()

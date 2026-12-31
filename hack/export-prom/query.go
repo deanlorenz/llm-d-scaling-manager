@@ -69,12 +69,43 @@ type mergedSeries struct {
 // releases the engine query's pooled point slices. For sliced queries each
 // slice's query is closed as soon as its points have been copied into the
 // merged matrix, so the cleanup is nil.
+// exprUsesStartOrEnd reports whether the parsed expression uses @ start() or
+// @ end(); such a query must not be sliced because @ refers to the whole
+// range's bounds, not each slice's.
+func exprUsesStartOrEnd(expr parser.Expr) bool {
+	found := false
+	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
+		switch n := node.(type) {
+		case *parser.VectorSelector:
+			if n.StartOrEnd != 0 {
+				found = true
+			}
+		case *parser.SubqueryExpr:
+			if n.StartOrEnd != 0 {
+				found = true
+			}
+		}
+		return nil
+	})
+	return found
+}
+
 func (qs *queryState) evalRange(ctx context.Context, query string, start, end time.Time, step time.Duration, opts promql.QueryOpts) (promql.Matrix, annotations.Annotations, func(), error) {
 	startMs := start.UnixMilli()
 	endMs := end.UnixMilli()
 	stepMs := step.Milliseconds()
 	sliceMs := qs.slice.Milliseconds()
-	if sliceMs <= 0 || endMs-startMs < sliceMs {
+	useSlice := sliceMs > 0 && endMs-startMs >= sliceMs
+	if useSlice {
+		expr, err := parser.ParseExpr(query)
+		if err != nil {
+			return nil, nil, nil, &queryParamError{err: err}
+		}
+		if exprUsesStartOrEnd(expr) {
+			useSlice = false
+		}
+	}
+	if !useSlice {
 		qry, err := qs.eng.NewRangeQuery(ctx, qs.store, opts, query, start, end, step)
 		if err != nil {
 			return nil, nil, nil, &queryParamError{err: err}

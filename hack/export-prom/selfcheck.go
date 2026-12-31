@@ -56,6 +56,12 @@ func runSelfCheck(ctx context.Context, qs *queryState, logw io.Writer) error {
 		fmt.Fprintln(logw, "export-prom: self-check: no counter metric; rate check skipped")
 	}
 
+	// (2b) Stored-value check on every metric group, on its first and last
+	// chunk by measured extents.
+	if err := checkAllGroupsStoredValues(ctx, qs, logw); err != nil {
+		return err
+	}
+
 	// (3) histogram_quantile over one _bucket metric if the export has one.
 	bucketName, bucketChunk, err := pickMetricChunk(qs, func(name string) bool {
 		return strings.HasSuffix(name, "_bucket")
@@ -179,6 +185,10 @@ func checkStoredValue(ctx context.Context, qs *queryState, name string, ch *deco
 	if !found {
 		return fmt.Errorf("chunk of %s has no samples", name)
 	}
+	return verifyStoredValue(ctx, qs, name, lset, smp)
+}
+
+func verifyStoredValue(ctx context.Context, qs *queryState, name string, lset labels.Labels, smp sample) error {
 	sel := seriesSelector(name, lset)
 	ts := time.UnixMilli(smp.T)
 	qry, err := qs.eng.NewInstantQuery(ctx, qs.store, promql.NewPrometheusQueryOpts(false, 0), sel, ts)
@@ -201,14 +211,176 @@ func checkStoredValue(ctx context.Context, qs *queryState, name string, ch *deco
 	if labels.Compare(got.Metric, lset) != 0 {
 		return fmt.Errorf("instant query %s returned labels %s, want %s", sel, got.Metric.String(), lset.String())
 	}
-	if math.Float64bits(got.F) != math.Float64bits(smp.V) {
-		return fmt.Errorf("instant query %s at %s returned value %v (bits %#x), want stored %v (bits %#x)",
-			sel, ts.UTC().Format(time.RFC3339Nano), got.F, math.Float64bits(got.F), smp.V, math.Float64bits(smp.V))
-	}
 	if got.T != smp.T {
 		return fmt.Errorf("instant query %s at %s returned timestamp %d, want %d", sel, ts.UTC().Format(time.RFC3339Nano), got.T, smp.T)
 	}
+	if math.Float64bits(got.F) != math.Float64bits(smp.V) {
+		// A later-wins conflict (within a file or across chunks) can
+		// legitimately return another stored value; accept it only when it
+		// equals the effective merged stored value.
+		eff, found, err := effectiveStoredValue(ctx, qs, name, lset, smp.T)
+		if err != nil {
+			return err
+		}
+		if found && math.Float64bits(eff) == math.Float64bits(got.F) {
+			return nil
+		}
+		return fmt.Errorf("instant query %s at %s returned value %v (bits %#x), want stored %v (bits %#x)",
+			sel, ts.UTC().Format(time.RFC3339Nano), got.F, math.Float64bits(got.F), smp.V, math.Float64bits(smp.V))
+	}
 	return nil
+}
+
+// effectiveStoredValue computes the value the later-wins merge rule yields at
+// ts for lset across all indexed chunks of name that cover it.
+func effectiveStoredValue(ctx context.Context, qs *queryState, name string, lset labels.Labels, ts int64) (float64, bool, error) {
+	mi := qs.store.idx.metrics[name]
+	if mi == nil {
+		return 0, false, nil
+	}
+	var (
+		val   float64
+		found bool
+	)
+	for i := range mi.chunks {
+		ref := mi.chunks[i]
+		if ref.samples == 0 || ref.minT > ts || ref.maxT < ts {
+			continue
+		}
+		ch, err := qs.store.getChunk(mi, ref)
+		if err != nil {
+			return 0, false, err
+		}
+		for si := range ch.series {
+			cs := &ch.series[si]
+			if cs.numSamples == 0 || labels.Compare(cs.lset.lset, lset) != 0 {
+				continue
+			}
+			xc, err := chunkenc.FromData(chunkenc.EncXOR, cs.data)
+			if err != nil {
+				return 0, false, err
+			}
+			it := xc.Iterator(nil)
+			if it.Seek(ts) == chunkenc.ValNone {
+				if err := it.Err(); err != nil {
+					return 0, false, err
+				}
+				continue
+			}
+			if t, v := it.At(); t == ts {
+				val, found = v, true
+			}
+		}
+	}
+	return val, found, nil
+}
+
+// checkAllGroupsStoredValues runs the stored-value check on every metric
+// group, on its first and last chunk by measured extents (minT and maxT).
+func checkAllGroupsStoredValues(ctx context.Context, qs *queryState, logw io.Writer) error {
+	idx := qs.store.idx
+	checked := 0
+	for _, name := range idx.names {
+		mi := idx.metrics[name]
+		if mi == nil {
+			continue
+		}
+		var first, last *chunkRef
+		for i := range mi.chunks {
+			ref := &mi.chunks[i]
+			if ref.samples == 0 {
+				continue
+			}
+			if first == nil || ref.minT < first.minT ||
+				(ref.minT == first.minT && ref.startMs < first.startMs) {
+				first = ref
+			}
+			if last == nil || ref.maxT > last.maxT ||
+				(ref.maxT == last.maxT && ref.startMs > last.startMs) {
+				last = ref
+			}
+		}
+		if first == nil {
+			continue
+		}
+		chFirst, err := qs.store.getChunk(mi, *first)
+		if err != nil {
+			return fmt.Errorf("self-check: decoding %s: %w", first.raw, err)
+		}
+		if err := checkStoredValueAtExtent(ctx, qs, name, chFirst, true); err != nil {
+			return fmt.Errorf("self-check (stored value, first chunk %s of %s): %w", first.raw, name, err)
+		}
+		chLast := chFirst
+		if last.raw != first.raw {
+			chLast, err = qs.store.getChunk(mi, *last)
+			if err != nil {
+				return fmt.Errorf("self-check: decoding %s: %w", last.raw, err)
+			}
+		}
+		if err := checkStoredValueAtExtent(ctx, qs, name, chLast, false); err != nil {
+			return fmt.Errorf("self-check (stored value, last chunk %s of %s): %w", last.raw, name, err)
+		}
+		checked++
+	}
+	if logw != nil {
+		fmt.Fprintf(logw, "export-prom: self-check: stored-value check ok for %d metric groups (first and last chunks)\n", checked)
+	}
+	return nil
+}
+
+func extremeSeriesSample(cs *compactSeries, wantMin bool) (sample, error) {
+	ch, err := chunkenc.FromData(chunkenc.EncXOR, cs.data)
+	if err != nil {
+		return sample{}, err
+	}
+	it := ch.Iterator(nil)
+	target := cs.maxT
+	if wantMin {
+		target = cs.minT
+	}
+	if it.Seek(target) == chunkenc.ValNone {
+		if err := it.Err(); err != nil {
+			return sample{}, err
+		}
+		return sample{}, errors.New("empty XOR chunk")
+	}
+	t, v := it.At()
+	return sample{T: t, V: v}, nil
+}
+
+// checkStoredValueAtExtent checks a stored value at a chunk's measured minT
+// (wantMin) or maxT.
+func checkStoredValueAtExtent(ctx context.Context, qs *queryState, name string, ch *decodedChunk, wantMin bool) error {
+	target := ch.maxT
+	if wantMin {
+		target = ch.minT
+	}
+	var (
+		lset  labels.Labels
+		smp   sample
+		found bool
+	)
+	for i := range ch.series {
+		cs := &ch.series[i]
+		if cs.numSamples == 0 {
+			continue
+		}
+		if (wantMin && cs.minT != target) || (!wantMin && cs.maxT != target) {
+			continue
+		}
+		s, err := extremeSeriesSample(cs, wantMin)
+		if err != nil {
+			return fmt.Errorf("chunk of %s: %w", name, err)
+		}
+		// Keep the last matching series entry: later entries win duplicates.
+		lset = cs.lset.lset
+		smp = s
+		found = true
+	}
+	if !found {
+		return fmt.Errorf("chunk of %s has no sample at measured extent %d", name, target)
+	}
+	return verifyStoredValue(ctx, qs, name, lset, smp)
 }
 
 func rangeWindow(ch *decodedChunk) (start, end time.Time, err error) {
