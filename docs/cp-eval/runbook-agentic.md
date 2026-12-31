@@ -78,7 +78,7 @@ When it ends:
 
 ## 4. Export and analysis
 
-Export the window with your environment's exporter, as in [runbook.md](runbook.md) §5, with the same metric list (`tools/cp-eval/bench/export-metrics-cp-eval.md`). There is no intended workload to verify against: the closed loop decides how much is sent.
+Export the window with your environment's exporter, as in [runbook.md](runbook.md) §5, with the same two lists (`tools/cp-eval/bench/export-metrics-cp-full.md` through the kit, then `export-metrics-cp-special.txt` through `tools/cp-eval/recapture/fetch-missing.sh`). There is no intended workload to verify against: the closed loop decides how much is sent.
 
 The analysis reads, per stage (second half), from the server side:
 - the request rate achieved;
