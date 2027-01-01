@@ -77,7 +77,7 @@ func TestCapacity_AMissedLeastOnAnIdlePodAddsNoQueue(t *testing.T) {
 // One pod whose least went unread while its sibling read it is no evidence,
 // never the peak: across the board is the key's, not the pod's.
 func TestCapacity_OnePodMissingTheLeastIsNoEvidence(t *testing.T) {
-	var cycles []Cycle
+	cycles := make([]Cycle, 0, 5)
 	for i := range 5 {
 		cycles = append(cycles, byCapacity(t0.Add(time.Duration(i)*minute),
 			least("p-0", 20000, 0, leastRead, 0), least("p-1", 20000, 1, leastMissing, 0)))
@@ -90,7 +90,7 @@ func TestCapacity_OnePodMissingTheLeastIsNoEvidence(t *testing.T) {
 // The router's hold is a queue whatever the engines read, a missed least
 // included.
 func TestCapacity_TheRouterHoldQueuesAMissedLeast(t *testing.T) {
-	var cycles []Cycle
+	cycles := make([]Cycle, 0, PeakRun+1)
 	for i := range PeakRun + 1 {
 		c := byCapacity(t0.Add(time.Duration(i)*minute), least("p-0", 20000, 0, leastRead, 0))
 		if i > 0 {
@@ -289,7 +289,7 @@ func TestCapacity_TheLeastHorizonIsPerKey(t *testing.T) {
 
 // A failed minute is counted as no evidence, not read as no queue.
 func TestCapacity_AFailedLeastIsCountedUnknown(t *testing.T) {
-	var cycles []Cycle
+	cycles := make([]Cycle, 0, 4)
 	for i := range 4 {
 		cycles = append(cycles, byCapacity(t0.Add(time.Duration(i)*minute), least("p-0", 20000, 1, leastFailed, 0)))
 	}
@@ -335,7 +335,7 @@ func TestCapacity_AFailedRunEndsWhenTheQueryAnswers(t *testing.T) {
 // A single-rank pod that waited for capacity at every sample is queued, as a
 // pod of many ranks is: five such minutes in a row are a peak under a queue.
 func TestCapacity_ASingleRankPodThatWaitedAllMinuteIsAQueue(t *testing.T) {
-	var cycles []Cycle
+	cycles := make([]Cycle, 0, 5)
 	for i := range 5 {
 		cycles = append(cycles, byCapacity(t0.Add(time.Duration(i)*minute), least("p-0", 24000, 2, leastRead, 1)))
 	}

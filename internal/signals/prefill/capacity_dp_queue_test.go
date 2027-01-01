@@ -47,7 +47,7 @@ func TestCapacity_ABriefWaitOnOneRankIsNoQueue(t *testing.T) {
 		{"eight ranks, whole count", 8, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var cycles []Cycle
+			cycles := make([]Cycle, 0, 5)
 			for i := range 5 {
 				rm := queued("p-0", 20000, 1)
 				rm.EngineRanks = tc.ranks
@@ -85,7 +85,7 @@ func TestCapacity_ARankThatWaitedAllMinuteIsAQueue(t *testing.T) {
 	}
 	for _, busy := range []bool{true, false} {
 		t.Run(fmt.Sprintf("busy %v", busy), func(t *testing.T) {
-			var cycles []Cycle
+			cycles := make([]Cycle, 0, MinBusyMinutes)
 			for i := range MinBusyMinutes {
 				c := cycle(t0.Add(time.Duration(i)*minute), sustained())
 				c.QueueByCapacity = true
@@ -168,7 +168,7 @@ func TestServiceLine_FillsADataParallelPodWithOnlyBriefWaits(t *testing.T) {
 func TestServiceLine_ARefusedLineLeavesABriefWaitPodABound(t *testing.T) {
 	for _, servedUnqueued := range []bool{true, false} {
 		t.Run(fmt.Sprintf("served unqueued %v", servedUnqueued), func(t *testing.T) {
-			var cycles []Cycle
+			cycles := make([]Cycle, 0, 40)
 			for i := range 40 {
 				rm := briefWait(onLine(2500, 0.25, 20000, 0.3, 4), true)
 				c := cycle(t0.Add(time.Duration(i)*minute), rm)
